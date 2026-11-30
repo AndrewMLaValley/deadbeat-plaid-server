@@ -4931,6 +4931,393 @@ summary.late_fees =
     }
   }
 );
+// ============================================================
+// REFERRAL LINKS — PERSONAL LINK GENERATION AND ATTRIBUTION
+// ============================================================
+
+function normalizedAppBaseUrl() {
+  return String(
+    process.env.APP_BASE_URL || ""
+  )
+    .trim()
+    .replace(/\/+$/, "");
+}
+
+function createReferralCode() {
+  /*
+    URL-safe, random, non-sequential code.
+    The database unique constraint remains authoritative for
+    collision protection.
+  */
+  return `DBT-${crypto
+    .randomBytes(12)
+    .toString("base64url")
+    .toUpperCase()}`;
+}
+
+async function findOrCreateReferralLink(userId) {
+  const existingResult = await pool.query(
+    `
+    select
+      id,
+      referral_code
+    from public.referral_links
+    where owner_user_id = $1
+    limit 1
+    `,
+    [userId]
+  );
+
+  if (existingResult.rows.length) {
+    return existingResult.rows[0];
+  }
+
+  /*
+    Retry only for the extremely unlikely event that a random
+    referral-code collision occurs, or if another request creates
+    this user's link at the same time.
+  */
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const referralCode = createReferralCode();
+
+    try {
+      const insertResult = await pool.query(
+        `
+        insert into public.referral_links (
+          owner_user_id,
+          referral_code
+        )
+        values ($1, $2)
+
+        on conflict (owner_user_id)
+        do nothing
+
+        returning
+          id,
+          referral_code
+        `,
+        [
+          userId,
+          referralCode
+        ]
+      );
+
+      if (insertResult.rows.length) {
+        return insertResult.rows[0];
+      }
+
+      /*
+        Another request may have created this user's link first.
+      */
+      const concurrentResult = await pool.query(
+        `
+        select
+          id,
+          referral_code
+        from public.referral_links
+        where owner_user_id = $1
+        limit 1
+        `,
+        [userId]
+      );
+
+      if (concurrentResult.rows.length) {
+        return concurrentResult.rows[0];
+      }
+
+    } catch (error) {
+      /*
+        PostgreSQL 23505 means the generated referral code collided
+        with an existing code. Generate a new random code and retry.
+      */
+      if (error?.code !== "23505") {
+        throw error;
+      }
+    }
+  }
+
+  throw new Error(
+    "Unable to create a unique referral link."
+  );
+}
+
+/*
+  Returns the signed-in user's permanent personal referral link.
+
+  This link is for referral attribution only. It does not provide
+  access to a tracker, cards, transactions, bank accounts, or any
+  other shared data.
+*/
+app.get(
+  "/my-referral-link",
+  requireVerifiedUser,
+  async (req, res) => {
+    try {
+      const appBaseUrl = normalizedAppBaseUrl();
+
+      if (!/^https:\/\//i.test(appBaseUrl)) {
+        return res.status(500).json({
+          error:
+            "The application referral URL is not configured."
+        });
+      }
+
+      const referralLink =
+        await findOrCreateReferralLink(
+          req.authenticatedUserId
+        );
+
+      return res.json({
+        success: true,
+        referral_code:
+          referralLink.referral_code,
+
+        referral_url:
+          `${appBaseUrl}/?ref=${encodeURIComponent(
+            referralLink.referral_code
+          )}`
+      });
+
+    } catch (error) {
+      console.error(
+        "my-referral-link error:",
+        error
+      );
+
+      return res.status(500).json({
+        error:
+          "Unable to prepare your referral link."
+      });
+    }
+  }
+);
+
+/*
+  Records referral attribution for the signed-in user.
+
+  Safeguards:
+  - the browser supplies only a referral code;
+  - the server derives both users from trusted records;
+  - a person cannot refer themselves;
+  - one referred account can have only one referrer;
+  - no billing reward is awarded here.
+*/
+app.post(
+  "/apply-referral",
+  requireVerifiedUser,
+  async (req, res) => {
+    const referralCode = String(
+      req.body?.referral_code || ""
+    )
+      .trim()
+      .toUpperCase();
+
+    if (
+      !/^DBT-[A-Z0-9_-]{8,100}$/.test(
+        referralCode
+      )
+    ) {
+      return res.status(400).json({
+        error:
+          "This referral link is invalid."
+      });
+    }
+
+    const client = await pool.connect();
+    let transactionStarted = false;
+
+    try {
+      await client.query("BEGIN");
+      transactionStarted = true;
+
+      const referralLinkResult =
+        await client.query(
+          `
+          select
+            id,
+            owner_user_id,
+            referral_code
+          from public.referral_links
+          where referral_code = $1
+          limit 1
+          for share
+          `,
+          [referralCode]
+        );
+
+      const referralLink =
+        referralLinkResult.rows[0];
+
+      if (!referralLink) {
+        await client.query("ROLLBACK");
+        transactionStarted = false;
+
+        return res.status(404).json({
+          error:
+            "This referral link is not valid."
+        });
+      }
+
+      if (
+        referralLink.owner_user_id ===
+        req.authenticatedUserId
+      ) {
+        await client.query("ROLLBACK");
+        transactionStarted = false;
+
+        return res.status(400).json({
+          error:
+            "You cannot apply your own referral link."
+        });
+      }
+
+      /*
+        Referral attribution must occur before the referred person
+        begins a subscription. This prevents retroactive application
+        of a referral after billing has started.
+      */
+      const billingResult = await client.query(
+        `
+        select id
+        from public.billing_subscriptions
+        where user_id = $1
+        limit 1
+        `,
+        [req.authenticatedUserId]
+      );
+
+      if (billingResult.rows.length) {
+        await client.query("ROLLBACK");
+        transactionStarted = false;
+
+        return res.status(409).json({
+          error:
+            "A referral link must be applied before subscription setup begins."
+        });
+      }
+
+      const existingReferralResult =
+        await client.query(
+          `
+          select
+            referrer_user_id
+          from public.referrals
+          where referred_user_id = $1
+          limit 1
+          for update
+          `,
+          [req.authenticatedUserId]
+        );
+
+      const existingReferral =
+        existingReferralResult.rows[0];
+
+      if (existingReferral) {
+        await client.query("COMMIT");
+        transactionStarted = false;
+
+        if (
+          existingReferral.referrer_user_id ===
+          referralLink.owner_user_id
+        ) {
+          return res.json({
+            success: true,
+            already_applied: true,
+            message:
+              "This referral link is already applied to your account."
+          });
+        }
+
+        return res.status(409).json({
+          error:
+            "A different referral link has already been applied to this account."
+        });
+      }
+
+      /*
+        Associate the attribution with the referred person's owned
+        tracker when one exists. Referral qualification remains tied
+        to the account, not tracker sharing.
+      */
+      const trackerResult = await client.query(
+        `
+        select id
+        from public.trackers
+        where owner_id = $1
+        order by created_at asc
+        limit 1
+        `,
+        [req.authenticatedUserId]
+      );
+
+      const referredTrackerId =
+        trackerResult.rows[0]?.id || null;
+
+      await client.query(
+        `
+        insert into public.referrals (
+          referral_link_id,
+          referrer_user_id,
+          referred_user_id,
+          referred_tracker_id
+        )
+        values ($1, $2, $3, $4)
+        `,
+        [
+          referralLink.id,
+          referralLink.owner_user_id,
+          req.authenticatedUserId,
+          referredTrackerId
+        ]
+      );
+
+      await client.query("COMMIT");
+      transactionStarted = false;
+
+      console.log(
+        "Referral attribution recorded:",
+        {
+          referral_code: referralLink.referral_code,
+          referrer_user_id:
+            referralLink.owner_user_id,
+          referred_user_id:
+            req.authenticatedUserId
+        }
+      );
+
+      return res.json({
+        success: true,
+        message:
+          "Referral link applied successfully."
+      });
+
+    } catch (error) {
+      if (transactionStarted) {
+        try {
+          await client.query("ROLLBACK");
+        } catch (rollbackError) {
+          console.error(
+            "Referral attribution rollback error:",
+            rollbackError
+          );
+        }
+      }
+
+      console.error(
+        "apply-referral error:",
+        error
+      );
+
+      return res.status(500).json({
+        error:
+          "Unable to apply the referral link."
+      });
+
+    } finally {
+      client.release();
+    }
+  }
+);
 // Start server
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
