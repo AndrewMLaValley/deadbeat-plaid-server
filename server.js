@@ -969,7 +969,223 @@ app.get('/notification-config', (req, res) => {
       jobSecretConfigured,
   });
 });
+function escapeEmailHtml(value) {
+  return String(value || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#039;");
+}
 
+function validEmailAddress(value) {
+  const email = String(value || "")
+    .trim()
+    .toLowerCase();
+
+  /*
+    Basic boundary validation. Resend performs provider-side
+    validation and delivery handling after this request.
+  */
+  return (
+    email.length <= 254 &&
+    /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)
+  );
+}
+
+/*
+  Sends a tracker invitation using the same Resend configuration used
+  by notification emails.
+
+  A valid Supabase user token is required. The sender must be both:
+  - a member of the specified tracker; and
+  - that tracker's owner.
+
+  The invite code is read only from the server database. It is never
+  accepted from the browser as an authority.
+*/
+app.post(
+  "/send-tracker-invitation",
+  requireVerifiedTrackerMember,
+  async (req, res) => {
+    try {
+      if (
+        !process.env.RESEND_API_KEY ||
+        !process.env.RESEND_FROM_EMAIL
+      ) {
+        return res.status(503).json({
+          error:
+            "Email invitations are not configured on the backend."
+        });
+      }
+
+      const recipientEmail = String(
+        req.body?.recipient_email || ""
+      )
+        .trim()
+        .toLowerCase();
+
+      if (!validEmailAddress(recipientEmail)) {
+        return res.status(400).json({
+          error:
+            "Enter a valid recipient email address."
+        });
+      }
+
+      const appBaseUrl = String(
+        process.env.APP_BASE_URL || ""
+      )
+        .trim()
+        .replace(/\/+$/, "");
+
+      if (!/^https:\/\//i.test(appBaseUrl)) {
+        return res.status(500).json({
+          error:
+            "The application invitation URL is not configured."
+        });
+      }
+
+      /*
+        Confirm the authenticated member is the owner before allowing
+        an external invitation email to be sent.
+      */
+      const { rows: trackerRows } =
+        await pool.query(
+          `
+          select
+            id,
+            name,
+            invite_code,
+            owner_id
+          from public.trackers
+          where id = $1
+            and owner_id = $2
+          limit 1
+          `,
+          [
+            req.authenticatedTrackerId,
+            req.authenticatedUserId
+          ]
+        );
+
+      const tracker = trackerRows[0];
+
+      if (!tracker) {
+        return res.status(403).json({
+          error:
+            "Only the tracker owner can send invitation emails."
+        });
+      }
+
+      const inviteCode = String(
+        tracker.invite_code || ""
+      )
+        .trim()
+        .toUpperCase();
+
+      if (!inviteCode) {
+        return res.status(409).json({
+          error:
+            "This tracker does not have an active invite code."
+        });
+      }
+
+      const invitationUrl =
+        `${appBaseUrl}/?invite=${
+          encodeURIComponent(inviteCode)
+        }`;
+
+      const trackerName = String(
+        tracker.name || "Deadbeat Tracker"
+      ).trim();
+
+      const safeTrackerName =
+        escapeEmailHtml(trackerName);
+
+      const safeInvitationUrl =
+        escapeEmailHtml(invitationUrl);
+
+      const { data, error } =
+        await resend.emails.send({
+          from: process.env.RESEND_FROM_EMAIL,
+          to: [recipientEmail],
+
+          subject:
+            `Invitation to join ${trackerName}`,
+
+          html: `
+            <h2>You're invited to join Deadbeat Tracker</h2>
+
+            <p>
+              You have been invited to join
+              <b>${safeTrackerName}</b>.
+            </p>
+
+            <p>
+              <a href="${safeInvitationUrl}">
+                Open your tracker invitation
+              </a>
+            </p>
+
+            <p>
+              The link lets you create a new account or sign in to an
+              existing account. After authentication, the shared
+              tracker will be added automatically.
+            </p>
+
+            <p>
+              Invite code: <b>${escapeEmailHtml(inviteCode)}</b>
+            </p>
+
+            <p>
+              If you were not expecting this invitation, you may ignore
+              this email.
+            </p>
+          `,
+        });
+
+      if (error) {
+        console.error(
+          "Resend tracker invitation error:",
+          error
+        );
+
+        return res.status(502).json({
+          error:
+            "The email provider could not send the tracker invitation."
+        });
+      }
+
+      console.log(
+        "Tracker invitation email sent:",
+        {
+          tracker_id: tracker.id,
+          sent_by: req.authenticatedUserId,
+          recipient: recipientEmail,
+          resend_id: data?.id || null
+        }
+      );
+
+      return res.json({
+        success: true,
+        message:
+          "Tracker invitation email sent.",
+        resend_id: data?.id || null
+      });
+
+    } catch (error) {
+      console.error(
+        "send-tracker-invitation error:",
+        error
+      );
+
+      return res.status(500).json({
+        error:
+          "Unable to send the tracker invitation email."
+      });
+    }
+  }
+);
 // Send a protected test email through Resend
 app.post('/send-test-notification-email', async (req, res) => {
   const jobSecret =
