@@ -5220,12 +5220,13 @@ app.post(
           existingReferral.referrer_user_id ===
           referralLink.owner_user_id
         ) {
-          return res.json({
-            success: true,
-            already_applied: true,
-            message:
-              "This referral link is already applied to your account."
-          });
+return res.json({
+  success: true,
+  applied: false,
+  already_applied: true,
+  message:
+    "This referral link is already applied to your account."
+});
         }
 
         return res.status(409).json({
@@ -5285,11 +5286,12 @@ app.post(
         }
       );
 
-      return res.json({
-        success: true,
-        message:
-          "Referral link applied successfully."
-      });
+return res.json({
+  success: true,
+  applied: true,
+  message:
+    "Referral link applied successfully."
+});
 
     } catch (error) {
       if (transactionStarted) {
@@ -5315,6 +5317,184 @@ app.post(
 
     } finally {
       client.release();
+    }
+  }
+);
+/*
+  Sends a referral email through the same Resend configuration used
+  for secure tracker invitations.
+
+  A referral email:
+  - uses the sender's permanent personal referral URL;
+  - does not share a tracker;
+  - does not grant access to cards, accounts, transactions, or
+    financial information;
+  - does not create a referral record by itself.
+*/
+app.post(
+  "/send-referral-email",
+  requireVerifiedUser,
+  async (req, res) => {
+    try {
+      if (
+        !process.env.RESEND_API_KEY ||
+        !process.env.RESEND_FROM_EMAIL
+      ) {
+        return res.status(503).json({
+          error:
+            "Referral email is not configured on the backend."
+        });
+      }
+
+      const recipientEmail = String(
+        req.body?.recipient_email || ""
+      )
+        .trim()
+        .toLowerCase();
+
+      if (!validEmailAddress(recipientEmail)) {
+        return res.status(400).json({
+          error:
+            "Enter a valid friend's email address."
+        });
+      }
+
+      if (
+        recipientEmail ===
+        String(req.authenticatedUserEmail || "")
+          .trim()
+          .toLowerCase()
+      ) {
+        return res.status(400).json({
+          error:
+            "You cannot send a referral email to your own address."
+        });
+      }
+
+      const appBaseUrl = normalizedAppBaseUrl();
+
+      if (!/^https:\/\//i.test(appBaseUrl)) {
+        return res.status(500).json({
+          error:
+            "The application referral URL is not configured."
+        });
+      }
+
+      /*
+        Retrieves the user's existing stable referral code or creates
+        it only if one does not already exist.
+      */
+      const referralLink =
+        await findOrCreateReferralLink(
+          req.authenticatedUserId
+        );
+
+      const referralUrl =
+        `${appBaseUrl}/?ref=${encodeURIComponent(
+          referralLink.referral_code
+        )}`;
+
+      const safeReferralUrl =
+        escapeEmailHtml(referralUrl);
+
+      const safeReferralCode =
+        escapeEmailHtml(
+          referralLink.referral_code
+        );
+
+      const { data, error } =
+        await resend.emails.send({
+          from: process.env.RESEND_FROM_EMAIL,
+          to: [recipientEmail],
+
+          subject:
+            "Try Deadbeat Tracker",
+
+          html: `
+            <h2>You've been referred to Deadbeat Tracker</h2>
+
+            <p>
+              A friend invited you to create your own independent
+              Deadbeat Tracker.
+            </p>
+
+            <p>
+              Your tracker will be private. This referral does
+              <b>not</b> give you access to the sender's tracker,
+              cards, bank accounts, transactions, or financial data.
+            </p>
+
+            <p>
+              <a href="${safeReferralUrl}">
+                Create Your Tracker
+              </a>
+            </p>
+
+            <p>
+              If the button does not open, use this referral link:
+            </p>
+
+            <p>
+              <a href="${safeReferralUrl}">
+                ${safeReferralUrl}
+              </a>
+            </p>
+
+            <p>
+              Referral code: <b>${safeReferralCode}</b>
+            </p>
+          `,
+
+          text: [
+            "You've been referred to Deadbeat Tracker.",
+            "",
+            "Create your own independent private tracker using this referral link:",
+            referralUrl,
+            "",
+            `Referral code: ${referralLink.referral_code}`,
+            "",
+            "This referral does not provide access to the sender's tracker, cards, bank accounts, transactions, or financial information."
+          ].join("\n")
+        });
+
+      if (error) {
+        console.error(
+          "Resend referral email error:",
+          error
+        );
+
+        return res.status(502).json({
+          error:
+            "The email provider could not send the referral email."
+        });
+      }
+
+      console.log(
+        "Referral email sent:",
+        {
+          sent_by: req.authenticatedUserId,
+          resend_id: data?.id || null
+        }
+      );
+
+      return res.json({
+        success: true,
+        message:
+          "Referral email sent.",
+        referral_url: referralUrl,
+        resend_id: data?.id || null
+      });
+
+    } catch (error) {
+      console.error(
+        "send-referral-email error:",
+        error
+      );
+
+      return res.status(500).json({
+        error:
+          "Unable to send the referral email."
+      });
     }
   }
 );
