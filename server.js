@@ -492,6 +492,88 @@ function decryptPlaidAccessToken(storedToken) {
 
   return plaintext.toString("utf8");
 }
+async function requireVerifiedUser(
+  req,
+  res,
+  next
+) {
+  try {
+    const authHeader =
+      req.headers.authorization || "";
+
+    const accessToken = authHeader
+      .replace(/^Bearer\s+/i, "")
+      .trim();
+
+    if (!accessToken) {
+      return res.status(401).json({
+        error: "Missing authorization token."
+      });
+    }
+
+    if (
+      !process.env.SUPABASE_URL ||
+      !process.env.SUPABASE_PUBLISHABLE_KEY
+    ) {
+      return res.status(500).json({
+        error:
+          "Supabase authentication is not configured on the backend."
+      });
+    }
+
+    const userResponse = await fetch(
+      `${process.env.SUPABASE_URL}/auth/v1/user`,
+      {
+        method: "GET",
+        headers: {
+          apikey:
+            process.env.SUPABASE_PUBLISHABLE_KEY,
+
+          Authorization:
+            `Bearer ${accessToken}`
+        }
+      }
+    );
+
+    if (!userResponse.ok) {
+      return res.status(401).json({
+        error:
+          "Invalid or expired authorization token."
+      });
+    }
+
+    const user = await userResponse.json();
+
+    const email = String(
+      user?.email || ""
+    )
+      .trim()
+      .toLowerCase();
+
+    if (!user?.id || !email) {
+      return res.status(401).json({
+        error:
+          "Authenticated user information was not returned."
+      });
+    }
+
+    req.authenticatedUserId = user.id;
+    req.authenticatedUserEmail = email;
+
+    next();
+
+  } catch (error) {
+    console.error(
+      "Authenticated-user middleware error:",
+      error
+    );
+
+    return res.status(500).json({
+      error:
+        "Unable to verify user authentication."
+    });
+  }
+}
 async function requireVerifiedTrackerMember(
   req,
   res,
@@ -977,7 +1059,6 @@ function escapeEmailHtml(value) {
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#039;");
 }
-
 function validEmailAddress(value) {
   const email = String(value || "")
     .trim()
@@ -993,9 +1074,15 @@ function validEmailAddress(value) {
   );
 }
 
+function hashInvitationToken(token) {
+  return crypto
+    .createHash("sha256")
+    .update(String(token || ""), "utf8")
+    .digest("hex");
+}
+
 /*
   Sends a tracker invitation using the same Resend configuration used
-  by notification emails.
 
   A valid Supabase user token is required. The sender must be both:
   - a member of the specified tracker; and
@@ -1008,6 +1095,8 @@ app.post(
   "/send-tracker-invitation",
   requireVerifiedTrackerMember,
   async (req, res) => {
+    let invitationId = null;
+
     try {
       if (
         !process.env.RESEND_API_KEY ||
@@ -1046,17 +1135,14 @@ app.post(
       }
 
       /*
-        Confirm the authenticated member is the owner before allowing
-        an external invitation email to be sent.
+        Only the tracker owner may invite another person.
       */
       const { rows: trackerRows } =
         await pool.query(
           `
           select
             id,
-            name,
-            invite_code,
-            owner_id
+            name
           from public.trackers
           where id = $1
             and owner_id = $2
@@ -1077,22 +1163,66 @@ app.post(
         });
       }
 
-      const inviteCode = String(
-        tracker.invite_code || ""
-      )
-        .trim()
-        .toUpperCase();
+      /*
+        A resend replaces any still-pending invitation for this
+        tracker and email address. It does not affect existing members.
+      */
+      await pool.query(
+        `
+        update public.tracker_invitations
+        set revoked_at = now()
 
-      if (!inviteCode) {
-        return res.status(409).json({
-          error:
-            "This tracker does not have an active invite code."
-        });
-      }
+        where tracker_id = $1
+          and lower(recipient_email) = $2
+          and used_at is null
+          and revoked_at is null
+        `,
+        [
+          tracker.id,
+          recipientEmail
+        ]
+      );
+
+      const rawToken = crypto
+        .randomBytes(32)
+        .toString("base64url");
+
+      const tokenHash =
+        hashInvitationToken(rawToken);
+
+      const { rows: invitationRows } =
+        await pool.query(
+          `
+          insert into public.tracker_invitations (
+            tracker_id,
+            recipient_email,
+            token_hash,
+            role,
+            created_by,
+            expires_at
+          )
+          values (
+            $1, $2, $3, 'editor', $4,
+            now() + interval '7 days'
+          )
+          returning
+            id,
+            expires_at
+          `,
+          [
+            tracker.id,
+            recipientEmail,
+            tokenHash,
+            req.authenticatedUserId
+          ]
+        );
+
+      const invitation = invitationRows[0];
+      invitationId = invitation.id;
 
       const invitationUrl =
         `${appBaseUrl}/?invite=${
-          encodeURIComponent(inviteCode)
+          encodeURIComponent(rawToken)
         }`;
 
       const trackerName = String(
@@ -1117,34 +1247,52 @@ app.post(
             <h2>You're invited to join Deadbeat Tracker</h2>
 
             <p>
-              You have been invited to join
+              You have been invited to collaborate on
               <b>${safeTrackerName}</b>.
             </p>
 
             <p>
               <a href="${safeInvitationUrl}">
-                Open your tracker invitation
+                Accept this invitation
               </a>
             </p>
 
             <p>
-              The link lets you create a new account or sign in to an
-              existing account. After authentication, the shared
-              tracker will be added automatically.
+              This invitation is tied to
+              <b>${escapeEmailHtml(recipientEmail)}</b>,
+              expires in seven days, and can be used only once.
             </p>
 
             <p>
-              Invite code: <b>${escapeEmailHtml(inviteCode)}</b>
-            </p>
-
-            <p>
-              If you were not expecting this invitation, you may ignore
-              this email.
+              If you were not expecting this invitation, you may
+              ignore this email.
             </p>
           `,
+
+          text: [
+            `You are invited to collaborate on ${trackerName}.`,
+            "",
+            "Accept this invitation:",
+            invitationUrl,
+            "",
+            `This invitation is for ${recipientEmail}, expires in seven days, and can be used only once.`
+          ].join("\n")
         });
 
       if (error) {
+        /*
+          Do not leave an unemailed invitation active when the
+          provider reports a send failure.
+        */
+        await pool.query(
+          `
+          update public.tracker_invitations
+          set revoked_at = now()
+          where id = $1
+          `,
+          [invitationId]
+        );
+
         console.error(
           "Resend tracker invitation error:",
           error
@@ -1157,9 +1305,10 @@ app.post(
       }
 
       console.log(
-        "Tracker invitation email sent:",
+        "One-time tracker invitation email sent:",
         {
           tracker_id: tracker.id,
+          invitation_id: invitationId,
           sent_by: req.authenticatedUserId,
           recipient: recipientEmail,
           resend_id: data?.id || null
@@ -1169,7 +1318,8 @@ app.post(
       return res.json({
         success: true,
         message:
-          "Tracker invitation email sent.",
+          "A one-time tracker invitation email was sent.",
+        expires_at: invitation.expires_at,
         resend_id: data?.id || null
       });
 
@@ -1186,7 +1336,168 @@ app.post(
     }
   }
 );
+app.post(
+  "/accept-tracker-invitation",
+  requireVerifiedUser,
+  async (req, res) => {
+    const rawToken = String(
+      req.body?.invite_token || ""
+    ).trim();
 
+    if (
+      rawToken.length < 20 ||
+      rawToken.length > 300
+    ) {
+      return res.status(400).json({
+        error:
+          "This tracker invitation is invalid or has expired."
+      });
+    }
+
+    const tokenHash =
+      hashInvitationToken(rawToken);
+
+    const client = await pool.connect();
+    let transactionStarted = false;
+
+    try {
+      await client.query("BEGIN");
+      transactionStarted = true;
+
+      /*
+        Lock the invitation row so two browser sessions cannot
+        successfully consume the same invitation token.
+      */
+      const { rows: invitationRows } =
+        await client.query(
+          `
+          select
+            invitation.id,
+            invitation.tracker_id,
+            invitation.recipient_email,
+            invitation.role,
+            tracker.name as tracker_name
+
+          from public.tracker_invitations as invitation
+
+          join public.trackers as tracker
+            on tracker.id = invitation.tracker_id
+
+          where invitation.token_hash = $1
+            and invitation.used_at is null
+            and invitation.revoked_at is null
+            and invitation.expires_at > now()
+
+          for update of invitation
+          `,
+          [tokenHash]
+        );
+
+      const invitation = invitationRows[0];
+
+      if (!invitation) {
+        await client.query("ROLLBACK");
+        transactionStarted = false;
+
+        return res.status(400).json({
+          error:
+            "This tracker invitation is invalid, expired, revoked, or already used."
+        });
+      }
+
+      if (
+        String(invitation.recipient_email)
+          .trim()
+          .toLowerCase() !==
+        req.authenticatedUserEmail
+      ) {
+        await client.query("ROLLBACK");
+        transactionStarted = false;
+
+        return res.status(403).json({
+          error:
+            "Sign in with the email address that received this tracker invitation."
+        });
+      }
+
+      await client.query(
+        `
+        insert into public.tracker_members (
+          tracker_id,
+          user_id,
+          role
+        )
+        values ($1, $2, $3)
+        on conflict do nothing
+        `,
+        [
+          invitation.tracker_id,
+          req.authenticatedUserId,
+          invitation.role
+        ]
+      );
+
+      await client.query(
+        `
+        update public.tracker_invitations
+        set
+          used_at = now(),
+          accepted_by_user_id = $2
+
+        where id = $1
+        `,
+        [
+          invitation.id,
+          req.authenticatedUserId
+        ]
+      );
+
+      await client.query("COMMIT");
+      transactionStarted = false;
+
+      console.log(
+        "One-time tracker invitation accepted:",
+        {
+          invitation_id: invitation.id,
+          tracker_id: invitation.tracker_id,
+          accepted_by: req.authenticatedUserId
+        }
+      );
+
+      return res.json({
+        success: true,
+        tracker_id: invitation.tracker_id,
+        tracker_name: invitation.tracker_name,
+        role: invitation.role
+      });
+
+    } catch (error) {
+      if (transactionStarted) {
+        try {
+          await client.query("ROLLBACK");
+        } catch (rollbackError) {
+          console.error(
+            "Invitation acceptance rollback error:",
+            rollbackError
+          );
+        }
+      }
+
+      console.error(
+        "accept-tracker-invitation error:",
+        error
+      );
+
+      return res.status(500).json({
+        error:
+          "Unable to accept the tracker invitation."
+      });
+
+    } finally {
+      client.release();
+    }
+  }
+);
 // Send a protected test email through Resend
 app.post('/send-test-notification-email', async (req, res) => {
   const jobSecret =
