@@ -1186,6 +1186,7 @@ app.post(
     }
   }
 );
+
 // Send a protected test email through Resend
 app.post('/send-test-notification-email', async (req, res) => {
   const jobSecret =
