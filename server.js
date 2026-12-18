@@ -7,8 +7,26 @@ const { Resend } = require('resend');
 const Stripe = require('stripe');
 const crypto = require('crypto');
 const { plaidClient } = require('./plaidClient');
-
 const app = express();
+
+app.use((req, res, next) => {
+  if (req.path !== "/subscription-access") {
+    return next();
+  }
+
+  const startedAt = Date.now();
+  const label = `[subscription-access] ${req.method}`;
+
+  console.log(`${label} received`);
+
+  res.once("finish", () => {
+    console.log(
+      `${label} responded ${res.statusCode} in ${Date.now() - startedAt} ms`
+    );
+  });
+
+  next();
+});
 
 app.use(cors());
 
