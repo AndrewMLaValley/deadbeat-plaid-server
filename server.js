@@ -1120,8 +1120,8 @@ app.post(
 
     try {
       if (
-        !process.env.RESEND_API_KEY ||
-        !process.env.RESEND_FROM_EMAIL
+      !resend ||
+!process.env.RESEND_FROM_EMAIL?.trim()
       ) {
         return res.status(503).json({
           error:
@@ -1521,6 +1521,7 @@ app.post(
 );
 // Send a protected test email through Resend
 app.post('/send-test-notification-email', async (req, res) => {
+ 
   const jobSecret =
     req.headers['x-notification-job-secret'];
 
@@ -1532,7 +1533,11 @@ app.post('/send-test-notification-email', async (req, res) => {
       error: 'Unauthorized notification job request',
     });
   }
-
+if (!resend || !process.env.RESEND_FROM_EMAIL?.trim()) {
+  return res.status(503).json({
+    error: "Test email is unavailable because email is not configured."
+  });
+}
   const { email } = req.body;
 
   if (!email) {
@@ -3267,10 +3272,10 @@ app.post('/run-minimum-payment-notifications', async (req, res) => {
   }
 
   if (
-    !process.env.RESEND_API_KEY ||
-    !process.env.RESEND_FROM_EMAIL
+!resend ||
+!process.env.RESEND_FROM_EMAIL?.trim()
   ) {
-    return res.status(500).json({
+    return res.status(503).json({
       error: 'Resend notification configuration is incomplete',
     });
   }
@@ -5358,8 +5363,8 @@ app.post(
   async (req, res) => {
     try {
       if (
-        !process.env.RESEND_API_KEY ||
-        !process.env.RESEND_FROM_EMAIL
+!resend ||
+!process.env.RESEND_FROM_EMAIL?.trim()
       ) {
         return res.status(503).json({
           error:
