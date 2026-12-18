@@ -869,11 +869,14 @@ app.post(
     }
   }
 );
-app.get(
+
+   app.get(
   "/subscription-access",
   requireVerifiedTrackerMember,
   async (req, res) => {
-    try {
+    res.set("Cache-Control", "no-store");
+
+       try {
       const { rows } = await pool.query(
         `
         select
