@@ -244,9 +244,12 @@ const pool = new Pool({
     rejectUnauthorized: false,
   },
 });
-const resend = new Resend(
-  process.env.RESEND_API_KEY
-);
+const resendApiKey = (process.env.RESEND_API_KEY || "").trim();
+const resend = resendApiKey ? new Resend(resendApiKey) : null;
+
+if (!resend) {
+  console.warn("RESEND_API_KEY is missing; email features are disabled.");
+}
 
 let stripeClient = null;
 
