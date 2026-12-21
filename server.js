@@ -1300,7 +1300,7 @@ app.post(
           text: [
             `You are invited to collaborate on ${trackerName}.`,
             "",
-            "Accept this invitation:",
+            "Open Deadbeat Tracker and join this shared tracker:",
             invitationUrl,
             "",
             `This invitation is for ${recipientEmail}, expires in seven days, and can be used only once.`
