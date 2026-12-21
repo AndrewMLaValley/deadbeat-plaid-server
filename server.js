@@ -3149,50 +3149,62 @@ function formatEmailMoney(value) {
 }
 
 function getPaymentCycleDates(localNow, dueDay) {
-  const safeDueDay = Math.min(
-    Math.max(Number(dueDay || 1), 1),
-    getDaysInMonth(localNow.year, localNow.month)
+  const normalizedDueDay = Math.max(
+    1,
+    Number(dueDay || 1)
   );
 
   const dueDate = {
     year: localNow.year,
     month: localNow.month,
-    day: safeDueDay,
-  };
 
-  const previousDueDate = shiftCalendarDate(
-    dueDate,
-    -Math.max(
-      28,
+    day: Math.min(
+      normalizedDueDay,
       getDaysInMonth(
-        dueDate.month === 1
-          ? dueDate.year - 1
-          : dueDate.year,
-        dueDate.month === 1
-          ? 12
-          : dueDate.month - 1
+        localNow.year,
+        localNow.month
       )
     )
-  );
+  };
 
-  const trackerDeadline = shiftCalendarDate(
-    dueDate,
-    -3
-  );
+  const previousMonth =
+    dueDate.month === 1
+      ? 12
+      : dueDate.month - 1;
 
-  const finalReminderDate = shiftCalendarDate(
-    dueDate,
-    -1
-  );
+  const previousYear =
+    dueDate.month === 1
+      ? dueDate.year - 1
+      : dueDate.year;
+
+  const previousDueDate = {
+    year: previousYear,
+    month: previousMonth,
+
+    day: Math.min(
+      normalizedDueDay,
+      getDaysInMonth(
+        previousYear,
+        previousMonth
+      )
+    )
+  };
 
   return {
     dueDate,
     previousDueDate,
-    trackerDeadline,
-    finalReminderDate,
+
+    trackerDeadline: shiftCalendarDate(
+      dueDate,
+      -3
+    ),
+
+    finalReminderDate: shiftCalendarDate(
+      dueDate,
+      -1
+    )
   };
 }
-
 async function writeNotificationLog({
   trackerId,
   cardId,
@@ -4565,13 +4577,15 @@ async function evaluateAutomaticLateFees() {
       const { rows: paymentRows } =
         await pool.query(
           `
-          select amount
-          from public.entries
-          where tracker_id = $1
-            and card_id = $2
-            and entry_type = 'payment'
-            and entry_date >= $3
-            and entry_date <= $4
+select amount
+from public.entries
+where tracker_id = $1
+  and card_id = $2
+  and entry_type = 'payment'
+  and coalesce(cash_moved, false) = true
+  and coalesce(is_planned_payment, false) = false
+  and entry_date >= $3
+  and entry_date <= $4
           `,
           [
             card.tracker_id,
@@ -4594,12 +4608,48 @@ async function evaluateAutomaticLateFees() {
         0,
         minimumPayment - paymentsRecorded
       );
+      /*
+        If a qualifying minimum payment was recorded for this
+        exact due-date cycle, any previously generated tracker
+        estimate is no longer applicable.
 
+        Retain the record for audit/history, but silently exclude
+        it from balances, funding requirements, and routine views.
+      */
       if (shortfall <= 0) {
+        const cancellationResult =
+          await pool.query(
+            `
+            update public.entries
+            set late_fee_canceled = true
+
+            where tracker_id = $1
+              and card_id = $2
+              and is_auto_late_fee = true
+              and late_fee_due_date = $3
+              and coalesce(late_fee_canceled, false) = false
+            `,
+            [
+              card.tracker_id,
+              card.id,
+              dueDateKey
+            ]
+          );
+
         summary.skipped_minimum_covered += 1;
+
+        if (cancellationResult.rowCount > 0) {
+          summary.details = summary.details || [];
+
+          summary.details.push({
+            card: card.name,
+            status: "late_fee_silently_canceled",
+            due_date: dueDateKey
+          });
+        }
+
         continue;
       }
-
       /*
         A canceled late fee remains the permanent override for
         this specific card and due-date cycle.
