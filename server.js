@@ -1593,6 +1593,200 @@ app.post(
     }
   }
 );
+/*
+  SHARED TRACKER MEMBER MANAGEMENT
+
+  Only the tracker owner may view or remove shared members.
+*/
+app.get(
+  "/tracker-members",
+  requireVerifiedTrackerMember,
+  async (req, res) => {
+    try {
+      const trackerId =
+        req.authenticatedTrackerId;
+
+      const ownerUserId =
+        req.authenticatedUserId;
+
+      const { rows: trackerRows } =
+        await pool.query(
+          `
+          select owner_id
+          from public.trackers
+          where id = $1
+          limit 1
+          `,
+          [trackerId]
+        );
+
+      const tracker = trackerRows[0];
+
+      if (
+        !tracker ||
+        tracker.owner_id !== ownerUserId
+      ) {
+        return res.status(403).json({
+          error:
+            "Only the tracker owner can manage shared members."
+        });
+      }
+
+      const { rows: members } =
+        await pool.query(
+          `
+          select
+            member.user_id,
+            member.role,
+            profile.display_name
+
+          from public.tracker_members as member
+
+          left join public.profiles as profile
+            on profile.id = member.user_id
+
+          where member.tracker_id = $1
+
+          order by
+            case
+              when member.user_id = $2 then 0
+              else 1
+            end,
+            coalesce(profile.display_name, '')
+          `,
+          [
+            trackerId,
+            ownerUserId
+          ]
+        );
+
+      return res.json({
+        members: members.map(member => ({
+          user_id: member.user_id,
+
+          display_name:
+            member.display_name ||
+            "Tracker Member",
+
+          role:
+            member.user_id === ownerUserId
+              ? "owner"
+              : member.role || "editor",
+
+          is_owner:
+            member.user_id === ownerUserId
+        }))
+      });
+
+    } catch (error) {
+      console.error(
+        "tracker-members error:",
+        error
+      );
+
+      return res.status(500).json({
+        error:
+          "Unable to load shared tracker members."
+      });
+    }
+  }
+);
+
+app.delete(
+  "/tracker-members/:memberUserId",
+  requireVerifiedTrackerMember,
+  async (req, res) => {
+    try {
+      const trackerId =
+        req.authenticatedTrackerId;
+
+      const ownerUserId =
+        req.authenticatedUserId;
+
+      const memberUserId = String(
+        req.params.memberUserId || ""
+      ).trim();
+
+      if (!memberUserId) {
+        return res.status(400).json({
+          error: "A tracker member is required."
+        });
+      }
+
+      const { rows: trackerRows } =
+        await pool.query(
+          `
+          select owner_id
+          from public.trackers
+          where id = $1
+          limit 1
+          `,
+          [trackerId]
+        );
+
+      const tracker = trackerRows[0];
+
+      if (
+        !tracker ||
+        tracker.owner_id !== ownerUserId
+      ) {
+        return res.status(403).json({
+          error:
+            "Only the tracker owner can remove shared members."
+        });
+      }
+
+      /*
+        Never allow the owner to remove themself.
+      */
+      if (memberUserId === ownerUserId) {
+        return res.status(400).json({
+          error:
+            "The tracker owner cannot be removed."
+        });
+      }
+
+      const removalResult =
+        await pool.query(
+          `
+          delete from public.tracker_members
+          where tracker_id = $1
+            and user_id = $2
+
+          returning user_id
+          `,
+          [
+            trackerId,
+            memberUserId
+          ]
+        );
+
+      if (!removalResult.rowCount) {
+        return res.status(404).json({
+          error:
+            "That member is no longer part of this tracker."
+        });
+      }
+
+      return res.json({
+        success: true,
+        message:
+          "Member removed from the shared tracker."
+      });
+
+    } catch (error) {
+      console.error(
+        "remove-tracker-member error:",
+        error
+      );
+
+      return res.status(500).json({
+        error:
+          "Unable to remove the tracker member."
+      });
+    }
+  }
+);
 // Send a protected test email through Resend
 app.post('/send-test-notification-email', async (req, res) => {
  
