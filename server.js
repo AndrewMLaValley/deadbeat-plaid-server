@@ -1635,15 +1635,19 @@ app.get(
       const { rows: members } =
         await pool.query(
           `
-          select
-            member.user_id,
-            member.role,
-            profile.display_name
+select
+  member.user_id,
+  member.role,
+  profile.display_name,
+  account.email
 
-          from public.tracker_members as member
+from public.tracker_members as member
 
-          left join public.profiles as profile
-            on profile.id = member.user_id
+left join public.profiles as profile
+  on profile.id = member.user_id
+
+left join auth.users as account
+  on account.id = member.user_id
 
           where member.tracker_id = $1
 
@@ -1667,7 +1671,10 @@ app.get(
           display_name:
             member.display_name ||
             "Tracker Member",
-
+email:
+  String(member.email || "")
+    .trim()
+    .toLowerCase(),
           role:
             member.user_id === ownerUserId
               ? "owner"
