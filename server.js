@@ -718,12 +718,45 @@ function stripePlanConfig(planKey) {
 
   return plans[planKey] || null;
 }
+async function authorizedTrackerOwner(req) {
+  const { rows } = await pool.query(
+    `
+    select
+      id,
+      owner_id
+    from public.trackers
+    where id = $1
+    limit 1
+    `,
+    [req.authenticatedTrackerId]
+  );
 
+  return rows[0] || null;
+}
 app.post(
   "/create-subscription-checkout",
   requireVerifiedTrackerMember,
   async (req, res) => {
     try {
+      const tracker =
+        await authorizedTrackerOwner(req);
+
+      if (!tracker) {
+        return res.status(404).json({
+          error: "Tracker not found."
+        });
+      }
+
+      if (
+        tracker.owner_id !==
+        req.authenticatedUserId
+      ) {
+        return res.status(403).json({
+          error:
+            "Only the tracker owner can manage this tracker's billing."
+        });
+      }
+
       const stripe = getStripeClient();
 
       if (!stripe) {
@@ -733,10 +766,16 @@ app.post(
         });
       }
 
-          const {
-        tracker_id,
+      const {
         plan_key
       } = req.body;
+
+      /*
+        Use the tracker ID already verified by the membership
+        middleware. Do not reuse a browser-provided tracker ID.
+      */
+      const trackerId =
+        req.authenticatedTrackerId;
 
       const plan = stripePlanConfig(plan_key);
 
@@ -747,7 +786,7 @@ app.post(
         });
       }
 
-        const appBaseUrl = String(
+      const appBaseUrl = String(
         process.env.APP_BASE_URL || ""
       )
         .trim()
@@ -761,8 +800,9 @@ app.post(
       }
 
       /*
-        Do not create duplicate trialing or active subscriptions.
-        Subscription management will be added later for existing users.
+        A subscription is owned by the tracker owner. Since this
+        route already requires the caller to be the owner, this is
+        also the account that starts Checkout.
       */
       const { rows: existingSubscriptions } =
         await pool.query(
@@ -772,7 +812,7 @@ app.post(
           where user_id = $1
           limit 1
           `,
-          [req.authenticatedUserId]
+          [tracker.owner_id]
         );
 
       const existingStatus =
@@ -802,17 +842,8 @@ app.post(
             }
           ],
 
-          /*
-            Checkout displays the optional generic promo-code field
-            during secure payment setup. The payment provider
-            validates submitted promotion codes.
-          */
           allow_promotion_codes: true,
 
-          /*
-            Collect payment details during the trial so the
-            subscription can continue after the seven-day trial.
-          */
           payment_method_collection: "always",
 
           subscription_data: {
@@ -820,28 +851,25 @@ app.post(
 
             metadata: {
               user_id:
-                req.authenticatedUserId,
+                tracker.owner_id,
 
               tracker_id:
-                tracker_id,
+                trackerId,
 
-                         plan_key:
-                plan_key,
-
-           
+              plan_key:
+                plan_key
             }
           },
 
           metadata: {
             user_id:
-              req.authenticatedUserId,
+              tracker.owner_id,
 
             tracker_id:
-              tracker_id,
+              trackerId,
 
-              plan_key:
-                plan_key,
-
+            plan_key:
+              plan_key
           },
 
           success_url:
@@ -869,17 +897,24 @@ app.post(
     }
   }
 );
-
-   app.get(
+  app.get(
   "/subscription-access",
   requireVerifiedTrackerMember,
   async (req, res) => {
     res.set("Cache-Control", "no-store");
 
-       try {
+    try {
+      /*
+        The requesting user must already be a verified tracker
+        member. Billing access is then evaluated using the owner
+        of the requested tracker, not the requesting member.
+      */
       const { rows } = await pool.query(
         `
         select
+          tracker.id as tracker_id,
+          tracker.owner_id,
+
           profile.billing_grandfathered,
 
           billing.subscription_status,
@@ -889,15 +924,18 @@ app.post(
           billing.trial_ends_at,
           billing.current_period_ends_at
 
-        from public.profiles as profile
+        from public.trackers as tracker
+
+        join public.profiles as profile
+          on profile.id = tracker.owner_id
 
         left join public.billing_subscriptions as billing
-          on billing.user_id = profile.id
+          on billing.user_id = tracker.owner_id
 
-        where profile.id = $1
+        where tracker.id = $1
         limit 1
         `,
-        [req.authenticatedUserId]
+        [req.authenticatedTrackerId]
       );
 
       const account = rows[0];
@@ -905,7 +943,7 @@ app.post(
       if (!account) {
         return res.status(404).json({
           error:
-            "Subscription access information was not found."
+            "Tracker billing access information was not found."
         });
       }
 
@@ -953,7 +991,19 @@ app.post(
           account.trial_ends_at || null,
 
         current_period_ends_at:
-          account.current_period_ends_at || null
+          account.current_period_ends_at || null,
+
+        /*
+          These are presentation hints only. The backend remains
+          authoritative for checkout and portal authorization.
+        */
+        is_tracker_owner:
+          account.owner_id ===
+          req.authenticatedUserId,
+
+        can_manage_billing:
+          account.owner_id ===
+          req.authenticatedUserId
       });
 
     } catch (error) {
@@ -974,6 +1024,25 @@ app.post(
   requireVerifiedTrackerMember,
   async (req, res) => {
     try {
+      const tracker =
+        await authorizedTrackerOwner(req);
+
+      if (!tracker) {
+        return res.status(404).json({
+          error: "Tracker not found."
+        });
+      }
+
+      if (
+        tracker.owner_id !==
+        req.authenticatedUserId
+      ) {
+        return res.status(403).json({
+          error:
+            "Only the tracker owner can manage this tracker's billing."
+        });
+      }
+
       const stripe = getStripeClient();
 
       if (!stripe) {
@@ -1008,7 +1077,7 @@ app.post(
         where user_id = $1
         limit 1
         `,
-        [req.authenticatedUserId]
+        [tracker.owner_id]
       );
 
       const billing = rows[0];
@@ -1016,7 +1085,7 @@ app.post(
       if (!billing?.stripe_customer_id) {
         return res.status(400).json({
           error:
-            "No billing customer record exists for this account."
+            "No billing customer record exists for this tracker owner."
         });
       }
 
