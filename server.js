@@ -1274,12 +1274,16 @@ app.post(
               You have been invited to collaborate on
               <b>${safeTrackerName}</b>.
             </p>
+<p>
+  <a href="${safeInvitationUrl}">
+    Open Deadbeat Tracker and join this shared tracker
+  </a>
+</p>
 
-            <p>
-              <a href="${safeInvitationUrl}">
-                Accept this invitation
-              </a>
-            </p>
+<p>
+  Use the same email address that received this invitation
+  when signing in or creating your account.
+</p>
 
             <p>
               This invitation is tied to
