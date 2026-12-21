@@ -1173,11 +1173,224 @@ function hashInvitationToken(token) {
     .update(String(token || ""), "utf8")
     .digest("hex");
 }
+const TRACKER_MEMBER_LIMIT = 5;
 
+async function reserveTrackerInvitationSeat({
+  trackerId,
+  ownerUserId,
+  recipientEmail,
+  tokenHash
+}) {
+  const client = await pool.connect();
+  let transactionStarted = false;
+
+  try {
+    await client.query("BEGIN");
+    transactionStarted = true;
+
+    /*
+      Lock the tracker row so two invitation requests cannot both
+      count the same remaining seat and overfill the tracker.
+    */
+    const { rows: trackerRows } =
+      await client.query(
+        `
+        select
+          id,
+          name
+        from public.trackers
+        where id = $1
+          and owner_id = $2
+        limit 1
+        for update
+        `,
+        [
+          trackerId,
+          ownerUserId
+        ]
+      );
+
+    const tracker = trackerRows[0];
+
+    if (!tracker) {
+      await client.query("ROLLBACK");
+      transactionStarted = false;
+
+      return {
+        ok: false,
+        status: 403,
+        error:
+          "Only the tracker owner can send invitation emails."
+      };
+    }
+
+    /*
+      Do not send an unnecessary invitation to someone who already
+      has membership in this tracker.
+    */
+    const { rows: existingMemberRows } =
+      await client.query(
+        `
+        select 1
+        from public.tracker_members as member
+
+        join auth.users as account
+          on account.id = member.user_id
+
+        where member.tracker_id = $1
+          and lower(account.email) = $2
+        limit 1
+        `,
+        [
+          tracker.id,
+          recipientEmail
+        ]
+      );
+
+    if (existingMemberRows.length) {
+      await client.query("ROLLBACK");
+      transactionStarted = false;
+
+      return {
+        ok: false,
+        status: 409,
+        error:
+          "This person is already a member of this tracker."
+      };
+    }
+
+    /*
+      Re-sending an invitation replaces the prior unused invitation
+      for this tracker and email address before capacity is counted.
+    */
+    await client.query(
+      `
+      update public.tracker_invitations
+      set revoked_at = now()
+
+      where tracker_id = $1
+        and lower(recipient_email) = $2
+        and used_at is null
+        and revoked_at is null
+      `,
+      [
+        tracker.id,
+        recipientEmail
+      ]
+    );
+
+    const { rows: memberCountRows } =
+      await client.query(
+        `
+        select count(*)::int as member_count
+        from public.tracker_members
+        where tracker_id = $1
+        `,
+        [tracker.id]
+      );
+
+    const { rows: pendingInvitationRows } =
+      await client.query(
+        `
+        select count(*)::int as pending_invitation_count
+        from public.tracker_invitations
+        where tracker_id = $1
+          and used_at is null
+          and revoked_at is null
+          and expires_at > now()
+        `,
+        [tracker.id]
+      );
+
+    const memberCount =
+      Number(
+        memberCountRows[0]?.member_count || 0
+      );
+
+    const pendingInvitationCount =
+      Number(
+        pendingInvitationRows[0]
+          ?.pending_invitation_count || 0
+      );
+
+    /*
+      Pending invitations reserve seats. For example:
+      3 members + 2 active invitations = full capacity.
+    */
+    if (
+      memberCount +
+      pendingInvitationCount >=
+      TRACKER_MEMBER_LIMIT
+    ) {
+      await client.query("ROLLBACK");
+      transactionStarted = false;
+
+      return {
+        ok: false,
+        status: 409,
+        error:
+          "This tracker has reached its five-member limit. Remove a member or allow a pending invitation to expire before inviting someone else."
+      };
+    }
+
+    const { rows: invitationRows } =
+      await client.query(
+        `
+        insert into public.tracker_invitations (
+          tracker_id,
+          recipient_email,
+          token_hash,
+          role,
+          created_by,
+          expires_at
+        )
+        values (
+          $1, $2, $3, 'editor', $4,
+          now() + interval '7 days'
+        )
+        returning
+          id,
+          expires_at
+        `,
+        [
+          tracker.id,
+          recipientEmail,
+          tokenHash,
+          ownerUserId
+        ]
+      );
+
+    await client.query("COMMIT");
+    transactionStarted = false;
+
+    return {
+      ok: true,
+      tracker,
+      invitation: invitationRows[0]
+    };
+
+  } catch (error) {
+    if (transactionStarted) {
+      try {
+        await client.query("ROLLBACK");
+      } catch (rollbackError) {
+        console.error(
+          "Tracker invitation reservation rollback error:",
+          rollbackError
+        );
+      }
+    }
+
+    throw error;
+
+  } finally {
+    client.release();
+  }
+}
 /*
   Sends a tracker invitation using the same Resend configuration used
 
-  A valid Supabase user token is required. The sender must be both:
+   A valid Supabase user token is required. The sender must be both:
   - a member of the specified tracker; and
   - that tracker's owner.
 
@@ -1227,55 +1440,6 @@ app.post(
         });
       }
 
-      /*
-        Only the tracker owner may invite another person.
-      */
-      const { rows: trackerRows } =
-        await pool.query(
-          `
-          select
-            id,
-            name
-          from public.trackers
-          where id = $1
-            and owner_id = $2
-          limit 1
-          `,
-          [
-            req.authenticatedTrackerId,
-            req.authenticatedUserId
-          ]
-        );
-
-      const tracker = trackerRows[0];
-
-      if (!tracker) {
-        return res.status(403).json({
-          error:
-            "Only the tracker owner can send invitation emails."
-        });
-      }
-
-      /*
-        A resend replaces any still-pending invitation for this
-        tracker and email address. It does not affect existing members.
-      */
-      await pool.query(
-        `
-        update public.tracker_invitations
-        set revoked_at = now()
-
-        where tracker_id = $1
-          and lower(recipient_email) = $2
-          and used_at is null
-          and revoked_at is null
-        `,
-        [
-          tracker.id,
-          recipientEmail
-        ]
-      );
-
       const rawToken = crypto
         .randomBytes(32)
         .toString("base64url");
@@ -1283,35 +1447,35 @@ app.post(
       const tokenHash =
         hashInvitationToken(rawToken);
 
-      const { rows: invitationRows } =
-        await pool.query(
-          `
-          insert into public.tracker_invitations (
-            tracker_id,
-            recipient_email,
-            token_hash,
-            role,
-            created_by,
-            expires_at
-          )
-          values (
-            $1, $2, $3, 'editor', $4,
-            now() + interval '7 days'
-          )
-          returning
-            id,
-            expires_at
-          `,
-          [
-            tracker.id,
-            recipientEmail,
-            tokenHash,
-            req.authenticatedUserId
-          ]
-        );
+      const seatReservation =
+        await reserveTrackerInvitationSeat({
+          trackerId:
+            req.authenticatedTrackerId,
 
-      const invitation = invitationRows[0];
-      invitationId = invitation.id;
+          ownerUserId:
+            req.authenticatedUserId,
+
+          recipientEmail,
+          tokenHash
+        });
+
+      if (!seatReservation.ok) {
+        return res.status(
+          seatReservation.status
+        ).json({
+          error:
+            seatReservation.error
+        });
+      }
+
+      const tracker =
+        seatReservation.tracker;
+
+      const invitation =
+        seatReservation.invitation;
+
+      invitationId =
+        invitation.id;
 
       const invitationUrl =
         `${appBaseUrl}/?invite=${
@@ -1529,8 +1693,67 @@ app.post(
       transactionStarted = true;
 
       /*
-        Lock the invitation row so two browser sessions cannot
-        successfully consume the same invitation token.
+        First identify the tracker without locking the invitation.
+        The authoritative invitation lookup occurs again after the
+        tracker row has been locked.
+      */
+      const { rows: invitationPointerRows } =
+        await client.query(
+          `
+          select tracker_id
+          from public.tracker_invitations
+          where token_hash = $1
+            and used_at is null
+            and revoked_at is null
+            and expires_at > now()
+          limit 1
+          `,
+          [tokenHash]
+        );
+
+      const invitationPointer =
+        invitationPointerRows[0];
+
+      if (!invitationPointer) {
+        await client.query("ROLLBACK");
+        transactionStarted = false;
+
+        return res.status(400).json({
+          error:
+            "This tracker invitation is invalid, expired, revoked, or already used."
+        });
+      }
+
+      /*
+        Every invitation-send and invitation-accept request locks the
+        tracker first. This consistent lock order prevents a deadlock
+        if an owner resends an invitation while a recipient accepts it.
+      */
+      const { rows: trackerRows } =
+        await client.query(
+          `
+          select id
+          from public.trackers
+          where id = $1
+          limit 1
+          for update
+          `,
+          [invitationPointer.tracker_id]
+        );
+
+      if (!trackerRows.length) {
+        await client.query("ROLLBACK");
+        transactionStarted = false;
+
+        return res.status(404).json({
+          error:
+            "This tracker is no longer available."
+        });
+      }
+
+      /*
+        With the tracker locked, re-read and lock the invitation.
+        This is the authoritative one-time-token validation.
       */
       const { rows: invitationRows } =
         await client.query(
@@ -1548,13 +1771,17 @@ app.post(
             on tracker.id = invitation.tracker_id
 
           where invitation.token_hash = $1
+            and invitation.tracker_id = $2
             and invitation.used_at is null
             and invitation.revoked_at is null
             and invitation.expires_at > now()
 
           for update of invitation
           `,
-          [tokenHash]
+          [
+            tokenHash,
+            invitationPointer.tracker_id
+          ]
         );
 
       const invitation = invitationRows[0];
@@ -1582,6 +1809,55 @@ app.post(
           error:
             "Sign in with the email address that received this tracker invitation."
         });
+      }
+
+      /*
+        A duplicate invitation for an existing member can be safely
+        consumed without requiring another available tracker seat.
+      */
+      const { rows: existingMemberRows } =
+        await client.query(
+          `
+          select 1
+          from public.tracker_members
+          where tracker_id = $1
+            and user_id = $2
+          limit 1
+          `,
+          [
+            invitation.tracker_id,
+            req.authenticatedUserId
+          ]
+        );
+
+      if (!existingMemberRows.length) {
+        const { rows: memberCountRows } =
+          await client.query(
+            `
+            select count(*)::int as member_count
+            from public.tracker_members
+            where tracker_id = $1
+            `,
+            [invitation.tracker_id]
+          );
+
+        const memberCount =
+          Number(
+            memberCountRows[0]?.member_count || 0
+          );
+
+        if (
+          memberCount >=
+          TRACKER_MEMBER_LIMIT
+        ) {
+          await client.query("ROLLBACK");
+          transactionStarted = false;
+
+          return res.status(409).json({
+            error:
+              "This tracker has reached its five-member limit. Ask the tracker owner to remove a member before accepting this invitation."
+          });
+        }
       }
 
       await client.query(
