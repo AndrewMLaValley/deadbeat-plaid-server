@@ -1364,6 +1364,73 @@ app.post(
     }
   }
 );
+/*
+  Returns only the recipient email for a valid, unused invitation.
+  This lets the frontend prefill Sign In and Create Account without
+  placing the email address in the invitation URL.
+*/
+app.post(
+  "/tracker-invitation-context",
+  async (req, res) => {
+    try {
+      const rawToken = String(
+        req.body?.invite_token || ""
+      ).trim();
+
+      if (
+        rawToken.length < 20 ||
+        rawToken.length > 300
+      ) {
+        return res.status(400).json({
+          error: "This invitation is invalid or has expired."
+        });
+      }
+
+      const tokenHash =
+        hashInvitationToken(rawToken);
+
+      const { rows } = await pool.query(
+        `
+        select
+          recipient_email
+        from public.tracker_invitations
+        where token_hash = $1
+          and used_at is null
+          and revoked_at is null
+          and expires_at > now()
+        limit 1
+        `,
+        [tokenHash]
+      );
+
+      const invitation = rows[0];
+
+      if (!invitation) {
+        return res.status(400).json({
+          error: "This invitation is invalid, expired, revoked, or already used."
+        });
+      }
+
+      return res.json({
+        recipient_email:
+          String(invitation.recipient_email || "")
+            .trim()
+            .toLowerCase()
+      });
+
+    } catch (error) {
+      console.error(
+        "tracker-invitation-context error:",
+        error
+      );
+
+      return res.status(500).json({
+        error:
+          "Unable to prepare this tracker invitation."
+      });
+    }
+  }
+);
 app.post(
   "/accept-tracker-invitation",
   requireVerifiedUser,
