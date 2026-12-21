@@ -4570,10 +4570,12 @@ async function evaluateAutomaticLateFees() {
         continue;
       }
 
-      const previousDueDateKey = formatDateKey(
-        cycle.previousDueDate
-      );
-
+const paymentWindowStartKey = formatDateKey(
+  shiftCalendarDate(
+    cycle.previousDueDate,
+    1
+  )
+);
       const { rows: paymentRows } =
         await pool.query(
           `
@@ -4587,12 +4589,12 @@ where tracker_id = $1
   and entry_date >= $3
   and entry_date <= $4
           `,
-          [
-            card.tracker_id,
-            card.id,
-            previousDueDateKey,
-            dueDateKey,
-          ]
+[
+  card.tracker_id,
+  card.id,
+  paymentWindowStartKey,
+  dueDateKey,
+]
         );
 
       const paymentsRecorded = paymentRows.reduce(
