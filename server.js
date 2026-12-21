@@ -3147,7 +3147,6 @@ function formatEmailMoney(value) {
     currency: "USD",
   }).format(Number(value || 0));
 }
-
 function getPaymentCycleDates(localNow, dueDay) {
   const normalizedDueDay = Math.max(
     1,
@@ -3205,6 +3204,7 @@ function getPaymentCycleDates(localNow, dueDay) {
     )
   };
 }
+
 async function writeNotificationLog({
   trackerId,
   cardId,
