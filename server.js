@@ -121,8 +121,10 @@ app.post(
           ...(subscription.metadata || {})
         };
 
-        await upsertBillingSubscription({
-          userId: metadata.user_id || "",
+  await upsertBillingSubscription({
+  userId: metadata.user_id || "",
+
+  trackerId: metadata.tracker_id || "",
 
           customerId: stripeCustomerId(
             checkoutSession.customer ||
@@ -176,9 +178,10 @@ app.post(
 
         const metadata =
           subscription.metadata || {};
+await upsertBillingSubscription({
+  userId: metadata.user_id || "",
 
-        await upsertBillingSubscription({
-          userId: metadata.user_id || "",
+  trackerId: metadata.tracker_id || "",
 
           customerId: stripeCustomerId(
             subscription.customer
@@ -323,7 +326,8 @@ function stripeSubscriptionId(value) {
 }
 
 async function upsertBillingSubscription({
-  userId,
+  trackerId,
+  userId = "",
   customerId = "",
   subscriptionId = "",
   planKey = "none",
@@ -333,15 +337,48 @@ async function upsertBillingSubscription({
   priceId = "",
   checkoutSessionId = ""
 }) {
-  if (!userId) {
+  if (!trackerId) {
     throw new Error(
-      "A billing event did not include a user ID."
+      "A billing event did not include a tracker ID."
+    );
+  }
+
+  /*
+    Derive the authoritative billing owner from the tracker. Stripe
+    metadata is validated when supplied, but never overrides the
+    database relationship.
+  */
+  const { rows: trackerRows } = await pool.query(
+    `
+    select owner_id
+    from public.trackers
+    where id = $1
+    limit 1
+    `,
+    [trackerId]
+  );
+
+  const tracker = trackerRows[0];
+
+  if (!tracker) {
+    throw new Error(
+      "A billing event referenced a tracker that no longer exists."
+    );
+  }
+
+  if (
+    userId &&
+    userId !== tracker.owner_id
+  ) {
+    throw new Error(
+      "Billing metadata user ID does not match the tracker owner."
     );
   }
 
   await pool.query(
     `
-      insert into public.billing_subscriptions as billing (
+    insert into public.billing_subscriptions as billing (
+      tracker_id,
       user_id,
       stripe_customer_id,
       stripe_subscription_id,
@@ -356,11 +393,13 @@ async function upsertBillingSubscription({
     )
     values (
       $1, $2, $3, $4, $5,
-      $6, $7, $8, $9,
+      $6, $7, $8, $9, $10,
       false, now()
     )
-    on conflict (user_id)
+    on conflict (tracker_id)
     do update set
+      user_id =
+        excluded.user_id,
       stripe_customer_id =
         excluded.stripe_customer_id,
       stripe_subscription_id =
@@ -372,7 +411,7 @@ async function upsertBillingSubscription({
           excluded.stripe_checkout_session_id,
           billing.stripe_checkout_session_id
         ),
-        plan_key =
+      plan_key =
         excluded.plan_key,
       subscription_status =
         excluded.subscription_status,
@@ -383,7 +422,8 @@ async function upsertBillingSubscription({
       updated_at = now()
     `,
     [
-      userId,
+      trackerId,
+      tracker.owner_id,
       customerId || null,
       subscriptionId || null,
       priceId || null,
@@ -807,12 +847,12 @@ app.post(
       const { rows: existingSubscriptions } =
         await pool.query(
           `
-          select subscription_status
-          from public.billing_subscriptions
-          where user_id = $1
-          limit 1
+    select subscription_status
+from public.billing_subscriptions
+where tracker_id = $1
+limit 1
           `,
-          [tracker.owner_id]
+        [trackerId]
         );
 
       const existingStatus =
@@ -827,7 +867,7 @@ app.post(
       ) {
         return res.status(409).json({
           error:
-            "An active subscription already exists for this account."
+            "An active subscription already exists for this tracker."
         });
       }
 
@@ -929,8 +969,8 @@ app.post(
         join public.profiles as profile
           on profile.id = tracker.owner_id
 
-        left join public.billing_subscriptions as billing
-          on billing.user_id = tracker.owner_id
+      left join public.billing_subscriptions as billing
+  on billing.tracker_id = tracker.id
 
         where tracker.id = $1
         limit 1
@@ -1071,13 +1111,12 @@ app.post(
           stripe_customer_id,
           subscription_status,
           access_override
+from public.billing_subscriptions
 
-        from public.billing_subscriptions
-
-        where user_id = $1
-        limit 1
+where tracker_id = $1
+limit 1
         `,
-        [tracker.owner_id]
+      [req.authenticatedTrackerId]
       );
 
       const billing = rows[0];
@@ -1085,7 +1124,7 @@ app.post(
       if (!billing?.stripe_customer_id) {
         return res.status(400).json({
           error:
-            "No billing customer record exists for this tracker owner."
+            "No billing customer record exists for this tracker."
         });
       }
 
