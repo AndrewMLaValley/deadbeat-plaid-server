@@ -116,15 +116,30 @@ app.post(
             subscriptionId
           );
 
-        const metadata = {
-          ...(checkoutSession.metadata || {}),
-          ...(subscription.metadata || {})
-        };
+const metadata = {
+  ...(checkoutSession.metadata || {}),
+  ...(subscription.metadata || {})
+};
 
-  await upsertBillingSubscription({
+const trackerId = String(
+  metadata.tracker_id || ""
+).trim();
+
+if (!trackerId) {
+  console.warn(
+    "Checkout subscription event skipped because tracker_id metadata is missing:",
+    subscriptionId
+  );
+
+  return res.json({
+    received: true
+  });
+}
+
+await upsertBillingSubscription({
   userId: metadata.user_id || "",
 
-  trackerId: metadata.tracker_id || "",
+  trackerId,
 
           customerId: stripeCustomerId(
             checkoutSession.customer ||
@@ -158,6 +173,9 @@ app.post(
           checkoutSessionId:
             checkoutSession.id || ""
         });
+await syncTrackerMemberSeats(
+  trackerId
+);
 
         console.log(
           "Checkout subscription recorded:",
@@ -176,12 +194,28 @@ app.post(
         const subscription =
           event.data.object;
 
-        const metadata =
-          subscription.metadata || {};
+  const metadata =
+  subscription.metadata || {};
+
+const trackerId = String(
+  metadata.tracker_id || ""
+).trim();
+
+if (!trackerId) {
+  console.warn(
+    "Subscription event skipped because tracker_id metadata is missing:",
+    subscription.id
+  );
+
+  return res.json({
+    received: true
+  });
+}
+
 await upsertBillingSubscription({
   userId: metadata.user_id || "",
 
-  trackerId: metadata.tracker_id || "",
+  trackerId,
 
           customerId: stripeCustomerId(
             subscription.customer
@@ -209,10 +243,13 @@ await upsertBillingSubscription({
               subscription.trial_end
             ),
 
-          priceId:
+              priceId:
             subscription.items?.data?.[0]
               ?.price?.id || ""
         });
+await syncTrackerMemberSeats(
+  trackerId
+);
 
         console.log(
           "Subscription status recorded:",
@@ -295,20 +332,16 @@ function billingPlanKey(value) {
 }
 
 function billingSubscriptionStatus(value) {
-  /*
-    These are the statuses currently used by the app's
-    duplicate-subscription guard. Other provider states are
-    safely treated as not started until expanded later.
-  */
   return [
     "trialing",
     "active",
-    "past_due"
+    "past_due",
+    "canceled",
+    "unpaid"
   ].includes(value)
     ? value
     : "not_started";
 }
-
 function stripeCustomerId(value) {
   if (typeof value === "string") {
     return value;
@@ -773,6 +806,395 @@ async function authorizedTrackerOwner(req) {
 
   return rows[0] || null;
 }
+function sharedMemberPriceIdForPlan(planKey) {
+  const priceIdByPlan = {
+    monthly:
+      process.env.STRIPE_SHARED_MEMBER_MONTHLY_PRICE_ID || "",
+
+    annual:
+      process.env.STRIPE_SHARED_MEMBER_ANNUAL_PRICE_ID || ""
+  };
+
+  return String(
+    priceIdByPlan[planKey] || ""
+  ).trim();
+}
+
+async function countTrackerAdditionalSeats(trackerId) {
+  const { rows } = await pool.query(
+    `
+    select count(*)::int as additional_seat_count
+    from public.tracker_members as member
+
+    join public.trackers as tracker
+      on tracker.id = member.tracker_id
+
+    where member.tracker_id = $1
+      and member.user_id <> tracker.owner_id
+    `,
+    [trackerId]
+  );
+
+  return Number(
+    rows[0]?.additional_seat_count || 0
+  );
+}
+
+async function recordTrackerMemberBillingSync({
+  trackerId,
+  desiredSeatQuantity,
+  syncedSeatQuantity,
+  syncStatus,
+  lastError = null
+}) {
+  await pool.query(
+    `
+    insert into public.tracker_member_billing_sync (
+      tracker_id,
+      desired_seat_quantity,
+      synced_seat_quantity,
+      sync_status,
+      last_error,
+      last_synced_at,
+      updated_at
+    )
+    values (
+      $1, $2, $3, $4, $5,
+      case
+        when $4 = 'synced' then now()
+        else null
+      end,
+      now()
+    )
+    on conflict (tracker_id)
+    do update set
+      desired_seat_quantity =
+        excluded.desired_seat_quantity,
+      synced_seat_quantity =
+        excluded.synced_seat_quantity,
+      sync_status =
+        excluded.sync_status,
+      last_error =
+        excluded.last_error,
+      last_synced_at =
+        case
+          when excluded.sync_status = 'synced'
+          then now()
+          else public.tracker_member_billing_sync.last_synced_at
+        end,
+      updated_at = now()
+    `,
+    [
+      trackerId,
+      desiredSeatQuantity,
+      syncedSeatQuantity,
+      syncStatus,
+      lastError
+    ]
+  );
+}
+
+async function withTrackerMemberBillingLock(
+  trackerId,
+  action
+) {
+  const client = await pool.connect();
+  let lockHeld = false;
+
+  try {
+    /*
+      Serializes Stripe seat changes for one tracker. This prevents
+      simultaneous invitation acceptances from creating duplicate
+      Stripe subscription items or incorrect quantities.
+    */
+    await client.query(
+      `
+      select pg_advisory_lock(
+        hashtextextended($1, 0)
+      )
+      `,
+      [trackerId]
+    );
+
+    lockHeld = true;
+
+    return await action();
+
+  } finally {
+    if (lockHeld) {
+      try {
+        await client.query(
+          `
+          select pg_advisory_unlock(
+            hashtextextended($1, 0)
+          )
+          `,
+          [trackerId]
+        );
+      } catch (unlockError) {
+        console.error(
+          "Tracker member billing lock release error:",
+          unlockError
+        );
+      }
+    }
+
+    client.release();
+  }
+}
+
+async function syncTrackerMemberSeats(trackerId) {
+  return withTrackerMemberBillingLock(
+    trackerId,
+    async () => {
+      let desiredSeatQuantity = 0;
+      let observedSeatQuantity = 0;
+
+      try {
+        desiredSeatQuantity =
+          await countTrackerAdditionalSeats(
+            trackerId
+          );
+
+        const { rows: billingRows } =
+          await pool.query(
+            `
+            select
+              tracker_id,
+              stripe_subscription_id,
+              plan_key,
+              subscription_status
+
+            from public.billing_subscriptions
+
+            where tracker_id = $1
+            limit 1
+            `,
+            [trackerId]
+          );
+
+        const billing = billingRows[0];
+
+        /*
+          A tracker can have members before its owner completes
+          Checkout. Keep the desired quantity for later reconciliation,
+          but do not attempt a Stripe update without a subscription.
+        */
+        if (!billing?.stripe_subscription_id) {
+          await recordTrackerMemberBillingSync({
+            trackerId,
+            desiredSeatQuantity,
+            syncedSeatQuantity: 0,
+            syncStatus: "pending",
+            lastError:
+              "No Stripe subscription exists for this tracker yet."
+          });
+
+          return {
+            ok: true,
+            status: "pending",
+            desired_seat_quantity:
+              desiredSeatQuantity,
+            synced_seat_quantity: 0
+          };
+        }
+
+        if (
+          ![
+            "trialing",
+            "active"
+          ].includes(billing.subscription_status)
+        ) {
+          await recordTrackerMemberBillingSync({
+            trackerId,
+            desiredSeatQuantity,
+            syncedSeatQuantity: 0,
+            syncStatus: "pending",
+            lastError:
+              "The tracker subscription is not active or trialing."
+          });
+
+          return {
+            ok: true,
+            status: "pending",
+            desired_seat_quantity:
+              desiredSeatQuantity,
+            synced_seat_quantity: 0
+          };
+        }
+
+        const sharedMemberPriceId =
+          sharedMemberPriceIdForPlan(
+            billing.plan_key
+          );
+
+        if (!sharedMemberPriceId) {
+          throw new Error(
+            `Missing shared-member Stripe Price ID for ${billing.plan_key} billing.`
+          );
+        }
+
+        const stripe = getStripeClient();
+
+        if (!stripe) {
+          throw new Error(
+            "Stripe is not configured on the backend."
+          );
+        }
+
+        const subscription =
+          await stripe.subscriptions.retrieve(
+            billing.stripe_subscription_id
+          );
+
+        const matchingItems =
+          (subscription.items?.data || []).filter(
+            item =>
+              item.price?.id ===
+              sharedMemberPriceId
+          );
+
+        if (matchingItems.length > 1) {
+          throw new Error(
+            "More than one shared-member subscription item exists for this tracker."
+          );
+        }
+
+        const existingSeatItem =
+          matchingItems[0] || null;
+
+        observedSeatQuantity = Number(
+          existingSeatItem?.quantity || 0
+        );
+
+        /*
+          No existing seat item and no additional members means the
+          Stripe subscription already matches the tracker.
+        */
+        if (
+          !existingSeatItem &&
+          desiredSeatQuantity === 0
+        ) {
+          await recordTrackerMemberBillingSync({
+            trackerId,
+            desiredSeatQuantity,
+            syncedSeatQuantity: 0,
+            syncStatus: "synced"
+          });
+
+          return {
+            ok: true,
+            status: "synced",
+            desired_seat_quantity: 0,
+            synced_seat_quantity: 0
+          };
+        }
+
+        /*
+          Stripe's always_invoice proration behavior creates an
+          immediate prorated invoice when the quantity is added,
+          changed, or removed.
+        */
+        if (!existingSeatItem) {
+          await stripe.subscriptionItems.create({
+            subscription:
+              billing.stripe_subscription_id,
+
+            price: sharedMemberPriceId,
+
+            quantity: desiredSeatQuantity,
+
+            proration_behavior: "always_invoice"
+          });
+
+        } else if (desiredSeatQuantity === 0) {
+          await stripe.subscriptionItems.del(
+            existingSeatItem.id,
+            {
+              proration_behavior: "always_invoice"
+            }
+          );
+
+        } else if (
+          observedSeatQuantity !==
+          desiredSeatQuantity
+        ) {
+          await stripe.subscriptionItems.update(
+            existingSeatItem.id,
+            {
+              quantity: desiredSeatQuantity,
+
+              proration_behavior:
+                "always_invoice"
+            }
+          );
+        }
+
+        await recordTrackerMemberBillingSync({
+          trackerId,
+          desiredSeatQuantity,
+          syncedSeatQuantity:
+            desiredSeatQuantity,
+          syncStatus: "synced"
+        });
+
+        return {
+          ok: true,
+          status: "synced",
+          desired_seat_quantity:
+            desiredSeatQuantity,
+          synced_seat_quantity:
+            desiredSeatQuantity
+        };
+
+      } catch (error) {
+        const errorMessage = String(
+          error?.message || error
+        ).slice(0, 2000);
+
+        console.error(
+          "Tracker shared-member billing sync failed:",
+          {
+            tracker_id: trackerId,
+            desired_seat_quantity:
+              desiredSeatQuantity,
+            error: errorMessage
+          }
+        );
+
+        try {
+          await recordTrackerMemberBillingSync({
+            trackerId,
+            desiredSeatQuantity,
+            syncedSeatQuantity:
+              observedSeatQuantity,
+            syncStatus: "failed",
+            lastError: errorMessage
+          });
+        } catch (recordError) {
+          console.error(
+            "Tracker shared-member billing failure could not be recorded:",
+            recordError
+          );
+        }
+
+        /*
+          Membership changes remain recorded. The sync table exposes
+          the failed reconciliation state for retry and owner support.
+        */
+        return {
+          ok: false,
+          status: "failed",
+          desired_seat_quantity:
+            desiredSeatQuantity,
+          synced_seat_quantity:
+            observedSeatQuantity,
+          error: errorMessage
+        };
+      }
+    }
+  );
+}
 app.post(
   "/create-subscription-checkout",
   requireVerifiedTrackerMember,
@@ -870,17 +1292,40 @@ limit 1
             "An active subscription already exists for this tracker."
         });
       }
+const additionalSeatQuantity =
+  await countTrackerAdditionalSeats(
+    trackerId
+  );
 
+const lineItems = [
+  {
+    price: plan.priceId,
+    quantity: 1
+  }
+];
+
+if (additionalSeatQuantity > 0) {
+  const sharedMemberPriceId =
+    sharedMemberPriceIdForPlan(
+      plan_key
+    );
+
+  if (!sharedMemberPriceId) {
+    return res.status(500).json({
+      error:
+        "Shared-member billing is not configured for this plan."
+    });
+  }
+
+  lineItems.push({
+    price: sharedMemberPriceId,
+    quantity: additionalSeatQuantity
+  });
+}
       const checkoutSession =
         await stripe.checkout.sessions.create({
           mode: "subscription",
-
-          line_items: [
-            {
-              price: plan.priceId,
-              quantity: 1
-            }
-          ],
+line_items: lineItems,
 
           allow_promotion_codes: true,
 
@@ -1150,6 +1595,73 @@ limit 1
       return res.status(500).json({
         error:
           "Unable to open billing management."
+      });
+    }
+  }
+);
+/*
+  OWNER-ONLY SHARED-MEMBER BILLING RETRY
+
+  Used when tracker_member_billing_sync shows a failed or pending
+  reconciliation. The server recalculates the actual accepted
+  non-owner member count and synchronizes Stripe to that quantity.
+*/
+app.post(
+  "/sync-tracker-member-billing",
+  requireVerifiedTrackerMember,
+  async (req, res) => {
+    try {
+      const tracker =
+        await authorizedTrackerOwner(req);
+
+      if (!tracker) {
+        return res.status(404).json({
+          error: "Tracker not found."
+        });
+      }
+
+      if (
+        tracker.owner_id !==
+        req.authenticatedUserId
+      ) {
+        return res.status(403).json({
+          error:
+            "Only the tracker owner can synchronize shared-member billing."
+        });
+      }
+
+      const billingSync =
+        await syncTrackerMemberSeats(
+          req.authenticatedTrackerId
+        );
+
+      /*
+        Membership remains unchanged even if Stripe synchronization
+        fails. The response tells the caller to inspect the recorded
+        tracker_member_billing_sync failure state.
+      */
+      if (!billingSync.ok) {
+        return res.status(502).json({
+          error:
+            "Shared-member billing could not be synchronized.",
+          billing_sync: billingSync
+        });
+      }
+
+      return res.json({
+        success: true,
+        billing_sync: billingSync
+      });
+
+    } catch (error) {
+      console.error(
+        "sync-tracker-member-billing error:",
+        error
+      );
+
+      return res.status(500).json({
+        error:
+          "Unable to synchronize shared-member billing."
       });
     }
   }
@@ -1942,14 +2454,17 @@ app.post(
           accepted_by: req.authenticatedUserId
         }
       );
-
-      return res.json({
-        success: true,
-        tracker_id: invitation.tracker_id,
-        tracker_name: invitation.tracker_name,
-        role: invitation.role
-      });
-
+const billingSync =
+  await syncTrackerMemberSeats(
+    invitation.tracker_id
+  );
+     return res.json({
+  success: true,
+  tracker_id: invitation.tracker_id,
+  tracker_name: invitation.tracker_name,
+  role: invitation.role,
+  billing_sync: billingSync
+});
     } catch (error) {
       if (transactionStarted) {
         try {
@@ -2158,11 +2673,15 @@ app.delete(
             "That member is no longer part of this tracker."
         });
       }
-
+const billingSync =
+  await syncTrackerMemberSeats(
+    trackerId
+  );
       return res.json({
         success: true,
         message:
-          "Member removed from the shared tracker."
+          "Member removed from the shared tracker.",
+        billing_sync: billingSync
       });
 
     } catch (error) {
