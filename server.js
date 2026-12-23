@@ -668,14 +668,12 @@ async function requireVerifiedUser(
     });
   }
 }
-/*
-  Sends a Supabase Auth account invitation for a recipient who does
-  not yet have a Deadbeat Tracker account.
 
-  SUPABASE_SERVICE_ROLE_KEY is server-only. Never expose it in the
-  browser, repository, client JavaScript, or email templates.
+/*
+  Generates a secure Supabase account-setup link without sending an
+  email. The link is delivered through the existing Resend service.
 */
-async function sendSupabaseAccountInvitation({
+async function generateSupabaseInviteActionLink({
   recipientEmail,
   redirectTo,
   trackerName
@@ -695,40 +693,27 @@ async function sendSupabaseAccountInvitation({
     !serviceRoleKey
   ) {
     throw new Error(
-      "Supabase Admin invitation is not configured."
+      "Supabase account-link generation is not configured."
     );
   }
 
   const response = await fetch(
-    `${supabaseUrl}/auth/v1/invite`,
+    `${supabaseUrl}/auth/v1/admin/generate_link`,
     {
       method: "POST",
 
       headers: {
         "Content-Type": "application/json",
-
-        /*
-          This credential must remain on the backend only.
-        */
         "apikey": serviceRoleKey,
-
         "Authorization":
           `Bearer ${serviceRoleKey}`
       },
 
       body: JSON.stringify({
+        type: "invite",
         email: recipientEmail,
-
-        /*
-          This return URL restores the one-time tracker invitation
-          after the recipient sets a password.
-        */
         redirect_to: redirectTo,
 
-        /*
-          Available to the Supabase Invite User email template as
-          user metadata if you later choose to personalize it.
-        */
         data: {
           invited_tracker_name: trackerName
         }
@@ -756,11 +741,98 @@ async function sendSupabaseAccountInvitation({
       result.msg ||
       result.error_description ||
       result.error ||
-      "Supabase could not send the account invitation."
+      "Supabase could not generate the account-setup link."
     );
   }
 
-  return result;
+  const actionLink = String(
+    result?.properties?.action_link ||
+    result?.action_link ||
+    ""
+  ).trim();
+
+  if (!/^https:\/\//i.test(actionLink)) {
+    throw new Error(
+      "Supabase did not return a valid account-setup link."
+    );
+  }
+
+  return {
+    actionLink,
+
+    /*
+      Returned so the account can be cleaned up if Resend fails
+      before the recipient receives the setup link.
+    */
+    userId: String(
+      result?.user?.id || ""
+    ).trim()
+  };
+}
+
+/*
+  Removes a newly generated, unemailed Auth user if the Resend
+  delivery attempt fails. This is never called for an existing user.
+*/
+async function deleteGeneratedSupabaseUser(userId) {
+  const normalizedUserId = String(
+    userId || ""
+  ).trim();
+
+  if (!normalizedUserId) {
+    return;
+  }
+
+  const supabaseUrl = String(
+    process.env.SUPABASE_URL || ""
+  )
+    .trim()
+    .replace(/\/+$/, "");
+
+  const serviceRoleKey = String(
+    process.env.SUPABASE_SERVICE_ROLE_KEY || ""
+  ).trim();
+
+  if (
+    !/^https:\/\//i.test(supabaseUrl) ||
+    !serviceRoleKey
+  ) {
+    throw new Error(
+      "Supabase Admin cleanup is not configured."
+    );
+  }
+
+  const response = await fetch(
+    `${supabaseUrl}/auth/v1/admin/users/${
+      encodeURIComponent(normalizedUserId)
+    }`,
+    {
+      method: "DELETE",
+
+      headers: {
+        "apikey": serviceRoleKey,
+        "Authorization":
+          `Bearer ${serviceRoleKey}`
+      }
+    }
+  );
+
+  /*
+    A missing user is already safely cleaned up.
+  */
+  if (response.status === 404) {
+    return;
+  }
+
+  if (!response.ok) {
+    const responseText =
+      await response.text();
+
+    throw new Error(
+      responseText ||
+      "Supabase could not remove the unemailed invited user."
+    );
+  }
 }
 async function requireVerifiedTrackerMember(
   req,
@@ -2153,10 +2225,20 @@ const recipientAlreadyHasAccount =
 
       const safeInvitationUrl =
         escapeEmailHtml(invitationUrl);
+const configuredLogoUrl = String(
+  process.env.APP_LOGO_URL || ""
+).trim();
+
+const safeLogoUrl =
+  /^https:\/\//i.test(configuredLogoUrl)
+    ? escapeEmailHtml(configuredLogoUrl)
+    : "";
 /*
-  A new recipient gets one Supabase account-invitation email instead
-  of a Resend tracker-only email. The account invitation confirms
-  email control and returns to the original tracker token.
+  New recipients receive a Deadbeat-branded Resend email containing
+  a secure Supabase-generated account-setup link.
+
+  Existing account holders skip this block and continue to the
+  existing Resend tracker invitation below.
 */
 if (!recipientAlreadyHasAccount) {
   const accountSetupReturnUrl =
@@ -2164,17 +2246,154 @@ if (!recipientAlreadyHasAccount) {
       rawToken
     )}&mode=invite`;
 
+  let generatedInvite = null;
+
   try {
-    await sendSupabaseAccountInvitation({
-      recipientEmail,
-      redirectTo: accountSetupReturnUrl,
-      trackerName
+    /*
+      This helper will replace sendSupabaseAccountInvitation().
+      It generates the link but does not send any email.
+    */
+    generatedInvite =
+      await generateSupabaseInviteActionLink({
+        recipientEmail,
+        redirectTo: accountSetupReturnUrl,
+        trackerName
+      });
+
+    const safeAccountSetupLink =
+      escapeEmailHtml(
+        generatedInvite.actionLink
+      );
+
+    const { data, error } =
+      await resend.emails.send({
+        from: process.env.RESEND_FROM_EMAIL,
+        to: [recipientEmail],
+
+        subject:
+          `Set up your account and join ${trackerName}`,
+
+        html: `
+          <div style="
+            margin:0 0 22px;
+            text-align:center;
+          ">
+            ${
+              safeLogoUrl
+                ? `
+                  <img
+                    src="${safeLogoUrl}"
+                    alt="Deadbeat Tracker"
+                    width="180"
+                    style="
+                      display:inline-block;
+                      width:180px;
+                      max-width:100%;
+                      height:auto;
+                      border:0;
+                      outline:none;
+                      text-decoration:none;
+                    ">
+                `
+                : `
+                  <div style="
+                    color:#12355b;
+                    font-family:Arial, Helvetica, sans-serif;
+                    font-size:24px;
+                    font-weight:700;
+                  ">
+                    Deadbeat Tracker
+                  </div>
+                `
+            }
+          </div>
+
+          <h2 style="
+            margin:0 0 16px;
+            color:#12355b;
+            font-family:Arial, Helvetica, sans-serif;
+          ">
+            You're invited to join Deadbeat Tracker
+          </h2>
+
+          <p>
+            You have been invited to collaborate on
+            <b>${safeTrackerName}</b>.
+          </p>
+
+          <p>
+            Set a password to finish creating your account.
+            You will then join this shared tracker automatically.
+          </p>
+
+          <p style="margin:24px 0">
+            <a
+              href="${safeAccountSetupLink}"
+              style="
+                display:inline-block;
+                padding:12px 18px;
+                background:#12355b;
+                color:#ffffff;
+                border-radius:6px;
+                font-weight:700;
+                text-decoration:none;
+              ">
+              Set Up Account and Join Tracker
+            </a>
+          </p>
+
+          <p>
+            This invitation is tied to
+            <b>${escapeEmailHtml(recipientEmail)}</b>,
+            expires in seven days, and can be used only once.
+          </p>
+
+          <p>
+            If you were not expecting this invitation, you may
+            ignore this email.
+          </p>
+        `,
+
+        text: [
+          `You are invited to collaborate on ${trackerName}.`,
+          "",
+          "Set a password and join the shared tracker:",
+          generatedInvite.actionLink,
+          "",
+          `This invitation is for ${recipientEmail}, expires in seven days, and can be used only once.`
+        ].join("\n")
+      });
+
+    if (error) {
+      throw new Error(
+        error.message ||
+        "Resend could not send the account-setup invitation."
+      );
+    }
+
+    console.log(
+      "New-recipient account setup email sent:",
+      {
+        tracker_id: tracker.id,
+        invitation_id: invitationId,
+        sent_by: req.authenticatedUserId,
+        resend_id: data?.id || null
+      }
+    );
+
+    return res.json({
+      success: true,
+      message:
+        "An account-setup invitation email was sent. " +
+        "The recipient will set a password and join the shared tracker automatically.",
+      expires_at: invitation.expires_at,
+      resend_id: data?.id || null
     });
 
   } catch (accountInviteError) {
     /*
-      Do not retain a tracker invitation if the account-invitation
-      email was not successfully started.
+      Revoke the tracker invitation if the generated account link or
+      branded Resend email cannot be delivered.
     */
     await pool.query(
       `
@@ -2185,8 +2404,25 @@ if (!recipientAlreadyHasAccount) {
       [invitationId]
     );
 
+    /*
+      The new replacement helper returns the newly created Auth user
+      ID. Remove that pending account when email delivery fails.
+    */
+    if (generatedInvite?.userId) {
+      try {
+        await deleteGeneratedSupabaseUser(
+          generatedInvite.userId
+        );
+      } catch (cleanupError) {
+        console.error(
+          "Unable to remove unemailed invited Auth user:",
+          cleanupError
+        );
+      }
+    }
+
     console.error(
-      "Supabase account invitation error:",
+      "New-recipient account setup email error:",
       accountInviteError
     );
 
@@ -2195,33 +2431,11 @@ if (!recipientAlreadyHasAccount) {
         "The account-setup invitation could not be sent."
     });
   }
-
-  console.log(
-    "New-recipient account invitation sent:",
-    {
-      tracker_id: tracker.id,
-      invitation_id: invitationId,
-      sent_by: req.authenticatedUserId
-    }
-  );
-
-  return res.json({
-    success: true,
-    message:
-      "An account-setup invitation was sent. " +
-      "The recipient will set a password and join the shared tracker automatically.",
-    expires_at: invitation.expires_at,
-    recipient_has_existing_account: false
-  });
 }
-      const configuredLogoUrl = String(
-  process.env.APP_LOGO_URL || ""
-).trim();
-
-const safeLogoUrl =
-  /^https:\/\//i.test(configuredLogoUrl)
-    ? escapeEmailHtml(configuredLogoUrl)
-    : "";
+         /*
+        Existing account holder:
+        preserve the original tracker-invitation experience.
+      */
       const { data, error } =
         await resend.emails.send({
           from: process.env.RESEND_FROM_EMAIL,
@@ -2231,67 +2445,77 @@ const safeLogoUrl =
             `Invitation to join ${trackerName}`,
 
           html: `
-         <div style="
-  margin:0 0 22px;
-  text-align:center;
-">
-  ${
-    safeLogoUrl
-      ? `
-        <img
-          src="${safeLogoUrl}"
-          alt="Deadbeat Tracker"
-          width="180"
-          style="
-            display:inline-block;
-            width:180px;
-            max-width:100%;
-            height:auto;
-            border:0;
-            outline:none;
-            text-decoration:none;
-          ">
-      `
-      : `
-        <div style="
-          color:#12355b;
-          font-family:Arial, Helvetica, sans-serif;
-          font-size:24px;
-          font-weight:700;
-        ">
-          Deadbeat Tracker
-        </div>
-      `
-  }
-</div>
+            <div style="
+              margin:0 0 22px;
+              text-align:center;
+            ">
+              ${
+                safeLogoUrl
+                  ? `
+                    <img
+                      src="${safeLogoUrl}"
+                      alt="Deadbeat Tracker"
+                      width="180"
+                      style="
+                        display:inline-block;
+                        width:180px;
+                        max-width:100%;
+                        height:auto;
+                        border:0;
+                        outline:none;
+                        text-decoration:none;
+                      ">
+                  `
+                  : `
+                    <div style="
+                      color:#12355b;
+                      font-family:Arial, Helvetica, sans-serif;
+                      font-size:24px;
+                      font-weight:700;
+                    ">
+                      Deadbeat Tracker
+                    </div>
+                  `
+              }
+            </div>
 
-<h2 style="
-  margin:0 0 16px;
-  color:#12355b;
-  font-family:Arial, Helvetica, sans-serif;
-">
-  You're invited to join Deadbeat Tracker
-</h2>
+            <h2 style="
+              margin:0 0 16px;
+              color:#12355b;
+              font-family:Arial, Helvetica, sans-serif;
+            ">
+              You're invited to join Deadbeat Tracker
+            </h2>
 
             <p>
               You have been invited to collaborate on
               <b>${safeTrackerName}</b>.
             </p>
-<p>
-  <a href="${safeInvitationUrl}">
-    Open Deadbeat Tracker and join this shared tracker
-  </a>
-</p>
 
-<p>
-  Use the same email address that received this invitation
-  when signing in or creating your account.
-</p>
+            <p style="margin:24px 0">
+              <a
+                href="${safeInvitationUrl}"
+                style="
+                  display:inline-block;
+                  padding:12px 18px;
+                  background:#12355b;
+                  color:#ffffff;
+                  border-radius:6px;
+                  font-weight:700;
+                  text-decoration:none;
+                ">
+                Open Deadbeat Tracker and Join
+              </a>
+            </p>
 
             <p>
-              This invitation is tied to
-              <b>${escapeEmailHtml(recipientEmail)}</b>,
-              expires in seven days, and can be used only once.
+              Sign in with the same email address that received
+              this invitation.
+            </p>
+
+            <p>
+              This invitation expires in seven days and can be used
+              only once.
             </p>
 
             <p>
@@ -2311,10 +2535,6 @@ const safeLogoUrl =
         });
 
       if (error) {
-        /*
-          Do not leave an unemailed invitation active when the
-          provider reports a send failure.
-        */
         await pool.query(
           `
           update public.tracker_invitations
@@ -2336,12 +2556,11 @@ const safeLogoUrl =
       }
 
       console.log(
-        "One-time tracker invitation email sent:",
+        "Existing-user tracker invitation email sent:",
         {
           tracker_id: tracker.id,
           invitation_id: invitationId,
           sent_by: req.authenticatedUserId,
-          recipient: recipientEmail,
           resend_id: data?.id || null
         }
       );
@@ -2366,7 +2585,7 @@ const safeLogoUrl =
       });
     }
   }
-);
+);   
 /*
   Returns only the recipient email for a valid, unused invitation.
   This lets the frontend prefill Sign In and Create Account without
