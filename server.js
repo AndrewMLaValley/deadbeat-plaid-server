@@ -668,6 +668,100 @@ async function requireVerifiedUser(
     });
   }
 }
+/*
+  Sends a Supabase Auth account invitation for a recipient who does
+  not yet have a Deadbeat Tracker account.
+
+  SUPABASE_SERVICE_ROLE_KEY is server-only. Never expose it in the
+  browser, repository, client JavaScript, or email templates.
+*/
+async function sendSupabaseAccountInvitation({
+  recipientEmail,
+  redirectTo,
+  trackerName
+}) {
+  const supabaseUrl = String(
+    process.env.SUPABASE_URL || ""
+  )
+    .trim()
+    .replace(/\/+$/, "");
+
+  const serviceRoleKey = String(
+    process.env.SUPABASE_SERVICE_ROLE_KEY || ""
+  ).trim();
+
+  if (
+    !/^https:\/\//i.test(supabaseUrl) ||
+    !serviceRoleKey
+  ) {
+    throw new Error(
+      "Supabase Admin invitation is not configured."
+    );
+  }
+
+  const response = await fetch(
+    `${supabaseUrl}/auth/v1/invite`,
+    {
+      method: "POST",
+
+      headers: {
+        "Content-Type": "application/json",
+
+        /*
+          This credential must remain on the backend only.
+        */
+        "apikey": serviceRoleKey,
+
+        "Authorization":
+          `Bearer ${serviceRoleKey}`
+      },
+
+      body: JSON.stringify({
+        email: recipientEmail,
+
+        /*
+          This return URL restores the one-time tracker invitation
+          after the recipient sets a password.
+        */
+        redirect_to: redirectTo,
+
+        /*
+          Available to the Supabase Invite User email template as
+          user metadata if you later choose to personalize it.
+        */
+        data: {
+          invited_tracker_name: trackerName
+        }
+      })
+    }
+  );
+
+  const responseText =
+    await response.text();
+
+  let result = {};
+
+  try {
+    result = responseText
+      ? JSON.parse(responseText)
+      : {};
+  } catch (error) {
+    result = {
+      error: responseText
+    };
+  }
+
+  if (!response.ok) {
+    throw new Error(
+      result.msg ||
+      result.error_description ||
+      result.error ||
+      "Supabase could not send the account invitation."
+    );
+  }
+
+  return result;
+}
 async function requireVerifiedTrackerMember(
   req,
   res,
@@ -1997,7 +2091,24 @@ app.post(
 
       const tokenHash =
         hashInvitationToken(rawToken);
+/*
+  Existing Deadbeat Tracker users retain the current Resend tracker
+  invitation flow. New recipients receive a Supabase Auth account
+  invitation instead.
+*/
+const { rows: existingAccountRows } =
+  await pool.query(
+    `
+    select id
+    from auth.users
+    where lower(email) = $1
+    limit 1
+    `,
+    [recipientEmail]
+  );
 
+const recipientAlreadyHasAccount =
+  existingAccountRows.length > 0;
       const seatReservation =
         await reserveTrackerInvitationSeat({
           trackerId:
@@ -2042,7 +2153,68 @@ app.post(
 
       const safeInvitationUrl =
         escapeEmailHtml(invitationUrl);
-const configuredLogoUrl = String(
+/*
+  A new recipient gets one Supabase account-invitation email instead
+  of a Resend tracker-only email. The account invitation confirms
+  email control and returns to the original tracker token.
+*/
+if (!recipientAlreadyHasAccount) {
+  const accountSetupReturnUrl =
+    `${appBaseUrl}/?invite=${encodeURIComponent(
+      rawToken
+    )}&mode=invite`;
+
+  try {
+    await sendSupabaseAccountInvitation({
+      recipientEmail,
+      redirectTo: accountSetupReturnUrl,
+      trackerName
+    });
+
+  } catch (accountInviteError) {
+    /*
+      Do not retain a tracker invitation if the account-invitation
+      email was not successfully started.
+    */
+    await pool.query(
+      `
+      update public.tracker_invitations
+      set revoked_at = now()
+      where id = $1
+      `,
+      [invitationId]
+    );
+
+    console.error(
+      "Supabase account invitation error:",
+      accountInviteError
+    );
+
+    return res.status(502).json({
+      error:
+        "The account-setup invitation could not be sent."
+    });
+  }
+
+  console.log(
+    "New-recipient account invitation sent:",
+    {
+      tracker_id: tracker.id,
+      invitation_id: invitationId,
+      sent_by: req.authenticatedUserId
+    }
+  );
+
+  return res.json({
+    success: true,
+    message:
+      "An account-setup invitation was sent. " +
+      "The recipient will set a password and join the shared tracker automatically.",
+    expires_at: invitation.expires_at,
+    recipient_has_existing_account: false
+  });
+}
+      const configuredLogoUrl = String(
   process.env.APP_LOGO_URL || ""
 ).trim();
 
