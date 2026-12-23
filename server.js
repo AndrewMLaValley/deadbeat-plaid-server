@@ -2381,15 +2381,13 @@ if (!recipientAlreadyHasAccount) {
       }
     );
 
-    return res.json({
-      success: true,
-      message:
-        "An account-setup invitation email was sent. " +
-        "The recipient will set a password and join the shared tracker automatically.",
-      expires_at: invitation.expires_at,
-      resend_id: data?.id || null
-    });
-
+   return res.json({
+  success: true,
+  message:
+    "Invitation email sent. The recipient can use the secure link to join the shared tracker.",
+  expires_at: invitation.expires_at,
+  resend_id: data?.id || null
+});
   } catch (accountInviteError) {
     /*
       Revoke the tracker invitation if the generated account link or
@@ -2565,13 +2563,13 @@ if (!recipientAlreadyHasAccount) {
         }
       );
 
-      return res.json({
-        success: true,
-        message:
-          "A one-time tracker invitation email was sent.",
-        expires_at: invitation.expires_at,
-        resend_id: data?.id || null
-      });
+return res.json({
+  success: true,
+  message:
+    "Invitation email sent. The recipient can use the secure link to join the shared tracker.",
+  expires_at: invitation.expires_at,
+  resend_id: data?.id || null
+});
 
     } catch (error) {
       console.error(
