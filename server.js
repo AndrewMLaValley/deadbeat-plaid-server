@@ -2042,7 +2042,14 @@ app.post(
 
       const safeInvitationUrl =
         escapeEmailHtml(invitationUrl);
+const configuredLogoUrl = String(
+  process.env.APP_LOGO_URL || ""
+).trim();
 
+const safeLogoUrl =
+  /^https:\/\//i.test(configuredLogoUrl)
+    ? escapeEmailHtml(configuredLogoUrl)
+    : "";
       const { data, error } =
         await resend.emails.send({
           from: process.env.RESEND_FROM_EMAIL,
@@ -2052,7 +2059,47 @@ app.post(
             `Invitation to join ${trackerName}`,
 
           html: `
-            <h2>You're invited to join Deadbeat Tracker</h2>
+         <div style="
+  margin:0 0 22px;
+  text-align:center;
+">
+  ${
+    safeLogoUrl
+      ? `
+        <img
+          src="${safeLogoUrl}"
+          alt="Deadbeat Tracker"
+          width="180"
+          style="
+            display:inline-block;
+            width:180px;
+            max-width:100%;
+            height:auto;
+            border:0;
+            outline:none;
+            text-decoration:none;
+          ">
+      `
+      : `
+        <div style="
+          color:#12355b;
+          font-family:Arial, Helvetica, sans-serif;
+          font-size:24px;
+          font-weight:700;
+        ">
+          Deadbeat Tracker
+        </div>
+      `
+  }
+</div>
+
+<h2 style="
+  margin:0 0 16px;
+  color:#12355b;
+  font-family:Arial, Helvetica, sans-serif;
+">
+  You're invited to join Deadbeat Tracker
+</h2>
 
             <p>
               You have been invited to collaborate on
