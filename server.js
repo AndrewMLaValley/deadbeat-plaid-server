@@ -4879,6 +4879,12 @@ function dailyDigestPurchaseRowsHtml(
             purchase.entry_date ||
             ""
           )}
+          <br>
+          Added by:
+          ${escapeEmailHtml(
+            purchase.creator_name ||
+            "Tracker Member"
+          )}
         </span>
       </td>
 
@@ -4915,11 +4921,15 @@ function dailyDigestPurchaseLines(
 ) {
   return purchases.map(purchase =>
     [
-      purchase.merchant || "Expense",
-      `Card: ${purchase.card_name || "Unknown Card"}`,
-      `Amount: ${formatEmailMoney(purchase.amount)}`,
-      `Funding: ${dailyDigestFundingStatus(purchase)}`
-    ].join(" — ")
+  purchase.merchant || "Expense",
+  `Added by: ${
+    purchase.creator_name ||
+    "Tracker Member"
+  }`,
+  `Card: ${purchase.card_name || "Unknown Card"}`,
+  `Amount: ${formatEmailMoney(purchase.amount)}`,
+  `Funding: ${dailyDigestFundingStatus(purchase)}`
+].join(" — ")
   ).join("\n");
 }
 function getPaymentCycleDates(localNow, dueDay) {
