@@ -4758,6 +4758,64 @@ function formatEmailMoney(value) {
     currency: "USD",
   }).format(Number(value || 0));
 }
+/*
+  Digest times use 24-hour HH:MM values and are intentionally limited
+  to 15-minute intervals because the scheduler runs every 15 minutes.
+*/
+function normalizeDailyActivityDigestTime(value) {
+  const timeValue = String(
+    value || ""
+  ).trim();
+
+  const match = timeValue.match(
+    /^([01]\d|2[0-3]):([0-5]\d)$/
+  );
+
+  if (!match) {
+    return "19:00";
+  }
+
+  const hour = Number(match[1]);
+  const minute = Number(match[2]);
+
+  if (minute % 15 !== 0) {
+    return "19:00";
+  }
+
+  return `${
+    String(hour).padStart(2, "0")
+  }:${
+    String(minute).padStart(2, "0")
+  }`;
+}
+
+/*
+  Allows a digest to run during the selected 15-minute scheduler
+  window. For example, a 19:15 selection may run from 19:15 through
+  19:29 in the recipient's selected timezone.
+*/
+function isDailyActivityDigestDue(
+  localNow,
+  selectedTime
+) {
+  const [
+    selectedHour,
+    selectedMinute
+  ] = normalizeDailyActivityDigestTime(
+    selectedTime
+  )
+    .split(":")
+    .map(Number);
+
+  if (localNow.hour !== selectedHour) {
+    return false;
+  }
+
+  return (
+    localNow.minute >= selectedMinute &&
+    localNow.minute < selectedMinute + 15
+  );
+}
 function dailyDigestFundingStatus(purchase) {
   const expenseAmount = Number(
     purchase.amount || 0
@@ -5423,11 +5481,13 @@ app.post(
       const { rows: recipients } =
         await pool.query(
           `
-          select
-            preference.tracker_id,
-            preference.user_id,
-            preference.email_address,
-            preference.timezone
+select
+  preference.tracker_id,
+  preference.user_id,
+  preference.email_address,
+  preference.timezone,
+
+  preference.daily_activity_digest_time
 
           from public.notification_preferences
             as preference
@@ -5480,10 +5540,24 @@ app.post(
           table ensures a recipient receives no more than one digest
           for this tracker and local calendar day.
         */
-        if (localNow.hour !== 19) {
-          continue;
-        }
+const selectedDigestTime =
+  normalizeDailyActivityDigestTime(
+    recipient.daily_activity_digest_time
+  );
 
+/*
+  Force mode is used only by the protected manual GitHub test.
+  Normal scheduled runs honor each user's saved delivery time.
+*/
+if (
+  !forceDigestTime &&
+  !isDailyActivityDigestDue(
+    localNow,
+    selectedDigestTime
+  )
+) {
+  continue;
+}
         summary.recipients_at_digest_time += 1;
 
         const digestLocalDate =
