@@ -15,7 +15,8 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Run protected daily activity digest job
+      - name: Run scheduled daily activity digest job
+        if: github.event_name == 'schedule'
         env:
           DIGEST_JOB_URL: >-
             https://deadbeat-plaid-server-3.onrender.com/run-daily-tracker-activity-digests
@@ -29,4 +30,22 @@ jobs:
             "$DIGEST_JOB_URL" \
             --header "Content-Type: application/json" \
             --header "x-daily-activity-digest-job-secret: $DIGEST_JOB_SECRET" \
+            --data '{}'
+
+      - name: Force daily activity digest test
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          DIGEST_JOB_URL: >-
+            https://deadbeat-plaid-server-3.onrender.com/run-daily-tracker-activity-digests
+
+          DIGEST_JOB_SECRET: >-
+            ${{ secrets.DAILY_ACTIVITY_DIGEST_JOB_SECRET }}
+
+        run: |
+          curl --fail-with-body --silent --show-error \
+            --request POST \
+            "$DIGEST_JOB_URL" \
+            --header "Content-Type: application/json" \
+            --header "x-daily-activity-digest-job-secret: $DIGEST_JOB_SECRET" \
+            --header "x-daily-activity-digest-force: true" \
             --data '{}'
