@@ -5462,14 +5462,7 @@ app.post(
           "Unauthorized daily activity digest job request."
       });
     }
-    /*
-      Force mode is reserved for an authenticated manual test run.
-      Scheduled executions still honor each recipient's saved time.
-    */
-    const forceDigestTime =
-      req.headers[
-        "x-daily-activity-digest-force"
-      ] === "true";
+
     if (
       !resend ||
       !process.env.RESEND_FROM_EMAIL?.trim()
@@ -5566,11 +5559,11 @@ const selectedDigestTime =
   );
 
 /*
-  Force mode is used only by the protected manual GitHub test.
-  Normal scheduled runs honor each user's saved delivery time.
+  Every execution, including a manual workflow run, honors the
+  recipient's saved local delivery time.
 */
 if (
-  !forceDigestTime &&
+if (
   !isDailyActivityDigestDue(
     localNow,
     selectedDigestTime
