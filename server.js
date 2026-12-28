@@ -4767,8 +4767,12 @@ function normalizeDailyActivityDigestTime(value) {
     value || ""
   ).trim();
 
+  /*
+    PostgreSQL time values may arrive as HH:MM:SS, while the
+    frontend stores and displays HH:MM. Accept both formats.
+  */
   const match = timeValue.match(
-    /^([01]\d|2[0-3]):([0-5]\d)$/
+    /^([01]\d|2[0-3]):([0-5]\d)(?::[0-5]\d)?$/
   );
 
   if (!match) {
@@ -4788,7 +4792,6 @@ function normalizeDailyActivityDigestTime(value) {
     String(minute).padStart(2, "0")
   }`;
 }
-
 /*
   Allows a digest to run during the selected 15-minute scheduler
   window. For example, a 19:15 selection may run from 19:15 through
@@ -5425,8 +5428,8 @@ if (canceledLateFeeRows.length) {
   DAILY SHARED-TRACKER ACTIVITY DIGEST
 
   The scheduler may call this endpoint repeatedly, such as every
-  15 minutes. The server sends a digest only when a recipient's
-  saved timezone is currently in the 7:00 PM hour.
+  15 minutes. The server sends a digest only during each recipient's
+  selected local delivery-time window.
 
   tracker_activity_digest_deliveries prevents duplicate sends for
   the same tracker, recipient, and recipient-local calendar date.
@@ -5449,7 +5452,14 @@ app.post(
           "Unauthorized daily activity digest job request."
       });
     }
-
+    /*
+      Force mode is reserved for an authenticated manual test run.
+      Scheduled executions still honor each recipient's saved time.
+    */
+    const forceDigestTime =
+      req.headers[
+        "x-daily-activity-digest-force"
+      ] === "true";
     if (
       !resend ||
       !process.env.RESEND_FROM_EMAIL?.trim()
