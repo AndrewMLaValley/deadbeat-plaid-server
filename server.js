@@ -5593,6 +5593,14 @@ if (
               entry.cash_moved,
 
               coalesce(
+                nullif(
+                  trim(creator.display_name),
+                  ''
+                ),
+                'Tracker Member'
+              ) as creator_name,
+
+              coalesce(
                 card.name,
                 'Unknown Card'
               ) as card_name,
@@ -5608,7 +5616,8 @@ if (
               on card.id = entry.card_id
              and card.tracker_id =
                  entry.tracker_id
-
+            left join public.profiles as creator
+              on creator.id = entry.created_by
             left join lateral (
               select
                 coalesce(
