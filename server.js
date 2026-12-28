@@ -4758,6 +4758,109 @@ function formatEmailMoney(value) {
     currency: "USD",
   }).format(Number(value || 0));
 }
+function dailyDigestFundingStatus(purchase) {
+  const expenseAmount = Number(
+    purchase.amount || 0
+  );
+
+  const fundedAmount = Number(
+    purchase.funded_amount || 0
+  );
+
+  /*
+    Existing historical expenses may have cash_moved=true without
+    linked transfer records. Preserve that established meaning.
+  */
+  if (
+    expenseAmount > 0 &&
+    fundedAmount >= expenseAmount
+  ) {
+    return "Fully covered";
+  }
+
+  if (fundedAmount > 0) {
+    return "Partially funded";
+  }
+
+  if (purchase.cash_moved === true) {
+    return "Fully covered";
+  }
+
+  return "Needs funding";
+}
+
+function dailyDigestPurchaseRowsHtml(
+  purchases
+) {
+  return purchases.map(purchase => `
+    <tr>
+      <td style="
+        padding:10px 8px;
+        border-bottom:1px solid #e5e7eb;
+      ">
+        <strong>
+          ${escapeEmailHtml(
+            purchase.merchant ||
+            "Expense"
+          )}
+        </strong><br>
+
+        <span style="
+          color:#64748b;
+          font-size:13px;
+        ">
+          ${escapeEmailHtml(
+            purchase.card_name ||
+            "Unknown Card"
+          )}
+          ·
+          ${escapeEmailHtml(
+            purchase.entry_date ||
+            ""
+          )}
+        </span>
+      </td>
+
+      <td style="
+        padding:10px 8px;
+        border-bottom:1px solid #e5e7eb;
+        text-align:right;
+        white-space:nowrap;
+        font-weight:700;
+      ">
+        ${formatEmailMoney(
+          purchase.amount
+        )}
+      </td>
+
+      <td style="
+        padding:10px 8px;
+        border-bottom:1px solid #e5e7eb;
+        text-align:right;
+        white-space:nowrap;
+      ">
+        ${escapeEmailHtml(
+          dailyDigestFundingStatus(
+            purchase
+          )
+        )}
+      </td>
+    </tr>
+  `).join("");
+}
+
+function dailyDigestPurchaseLines(
+  purchases
+) {
+  return purchases.map(purchase =>
+    [
+      purchase.merchant || "Expense",
+      `Card: ${purchase.card_name || "Unknown Card"}`,
+      `Amount: ${formatEmailMoney(purchase.amount)}`,
+      `Funding: ${dailyDigestFundingStatus(purchase)}`
+    ].join(" — ")
+  ).join("\n");
+}
 function getPaymentCycleDates(localNow, dueDay) {
   const normalizedDueDay = Math.max(
     1,
@@ -5260,6 +5363,562 @@ if (canceledLateFeeRows.length) {
     });
   }
 });
+/*
+  DAILY SHARED-TRACKER ACTIVITY DIGEST
+
+  The scheduler may call this endpoint repeatedly, such as every
+  15 minutes. The server sends a digest only when a recipient's
+  saved timezone is currently in the 7:00 PM hour.
+
+  tracker_activity_digest_deliveries prevents duplicate sends for
+  the same tracker, recipient, and recipient-local calendar date.
+*/
+app.post(
+  "/run-daily-tracker-activity-digests",
+  async (req, res) => {
+    const jobSecret =
+      req.headers[
+        "x-daily-activity-digest-job-secret"
+      ];
+
+    if (
+      !jobSecret ||
+      jobSecret !==
+        process.env.DAILY_ACTIVITY_DIGEST_JOB_SECRET
+    ) {
+      return res.status(401).json({
+        error:
+          "Unauthorized daily activity digest job request."
+      });
+    }
+
+    if (
+      !resend ||
+      !process.env.RESEND_FROM_EMAIL?.trim()
+    ) {
+      return res.status(503).json({
+        error:
+          "Daily activity email is not configured."
+      });
+    }
+
+    const now = new Date();
+
+    const summary = {
+      recipients_checked: 0,
+      recipients_at_digest_time: 0,
+      digests_sent: 0,
+      digests_skipped: 0,
+      digests_failed: 0,
+      details: []
+    };
+
+    try {
+      /*
+        Eligible recipients must:
+        - still belong to the tracker;
+        - have opted into the daily activity digest; and
+        - have a saved email address.
+      */
+      const { rows: recipients } =
+        await pool.query(
+          `
+          select
+            preference.tracker_id,
+            preference.user_id,
+            preference.email_address,
+            preference.timezone
+
+          from public.notification_preferences
+            as preference
+
+          join public.tracker_members
+            as member
+            on member.tracker_id =
+                 preference.tracker_id
+           and member.user_id =
+                 preference.user_id
+
+          where preference.daily_activity_digest_enabled = true
+            and nullif(
+              trim(preference.email_address),
+              ''
+            ) is not null
+          `
+        );
+
+      for (const recipient of recipients) {
+        summary.recipients_checked += 1;
+
+        const timezone = String(
+          recipient.timezone || "UTC"
+        ).trim() || "UTC";
+
+        let localNow;
+
+        try {
+          localNow = getTimeZoneParts(
+            now,
+            timezone
+          );
+        } catch (timezoneError) {
+          summary.digests_failed += 1;
+
+          summary.details.push({
+            tracker_id: recipient.tracker_id,
+            user_id: recipient.user_id,
+            status: "failed",
+            error:
+              "Saved notification timezone is invalid."
+          });
+
+          continue;
+        }
+
+        /*
+          The scheduler should run every 15–30 minutes. The delivery
+          table ensures a recipient receives no more than one digest
+          for this tracker and local calendar day.
+        */
+        if (localNow.hour !== 19) {
+          continue;
+        }
+
+        summary.recipients_at_digest_time += 1;
+
+        const digestLocalDate =
+          formatDateKey({
+            year: localNow.year,
+            month: localNow.month,
+            day: localNow.day
+          });
+
+        /*
+          Include today's recorded purchases made by other members.
+          Cash-funding status uses completed linked transfers when
+          available, then falls back to the historical cash_moved flag.
+        */
+        const { rows: purchases } =
+          await pool.query(
+            `
+            select
+              entry.id,
+              entry.merchant,
+              entry.amount,
+              entry.entry_date,
+              entry.cash_moved,
+
+              coalesce(
+                card.name,
+                'Unknown Card'
+              ) as card_name,
+
+              coalesce(
+                funding.funded_amount,
+                0
+              ) as funded_amount
+
+            from public.entries as entry
+
+            left join public.cards as card
+              on card.id = entry.card_id
+             and card.tracker_id =
+                 entry.tracker_id
+
+            left join lateral (
+              select
+                coalesce(
+                  sum(transfer.amount),
+                  0
+                ) as funded_amount
+
+              from public.bank_account_transfers
+                as transfer
+
+              where transfer.expense_entry_id =
+                    entry.id
+
+                and (
+                  (
+                    transfer.transfer_mode =
+                      'manual_recorded'
+                    and coalesce(
+                      transfer.cash_moved,
+                      false
+                    ) = true
+                  )
+
+                  or (
+                    transfer.transfer_mode =
+                      'plaid_live'
+                    and lower(
+                      coalesce(
+                        transfer.transfer_status,
+                        ''
+                      )
+                    ) = 'settled'
+                  )
+
+                  or (
+                    transfer.transfer_mode is null
+                    and coalesce(
+                      transfer.cash_moved,
+                      false
+                    ) = true
+                  )
+                )
+            ) as funding
+              on true
+
+            where entry.tracker_id = $1
+              and entry.entry_type = 'expense'
+              and entry.entry_date = $2
+              and entry.created_by is distinct from
+                  $3::uuid
+              and coalesce(
+                entry.is_auto_late_fee,
+                false
+              ) = false
+              and not (
+                coalesce(
+                  entry.is_auto_late_fee,
+                  false
+                )
+                and coalesce(
+                  entry.late_fee_canceled,
+                  false
+                )
+              )
+
+            order by
+              entry.created_at asc,
+              entry.id asc
+            `,
+            [
+              recipient.tracker_id,
+              digestLocalDate,
+              recipient.user_id
+            ]
+          );
+
+        if (!purchases.length) {
+          summary.digests_skipped += 1;
+          continue;
+        }
+
+        const transactionTotal =
+          purchases.reduce(
+            (total, purchase) =>
+              total + Number(
+                purchase.amount || 0
+              ),
+            0
+          );
+
+        /*
+          Claim the digest before sending. A prior failed delivery may
+          be retried; a sent delivery cannot be sent again.
+        */
+        const claimResult =
+          await pool.query(
+            `
+            insert into
+              public.tracker_activity_digest_deliveries (
+                tracker_id,
+                recipient_user_id,
+                digest_local_date,
+                digest_timezone,
+                transaction_count,
+                transaction_total,
+                delivery_status,
+                last_error,
+                updated_at
+              )
+            values (
+              $1, $2, $3, $4, $5, $6,
+              'pending', null, now()
+            )
+            on conflict (
+              tracker_id,
+              recipient_user_id,
+              digest_local_date
+            )
+            do update set
+              digest_timezone =
+                excluded.digest_timezone,
+              transaction_count =
+                excluded.transaction_count,
+              transaction_total =
+                excluded.transaction_total,
+              delivery_status =
+                'pending',
+              last_error = null,
+              updated_at = now()
+where public
+  .tracker_activity_digest_deliveries
+  .delivery_status = 'failed'
+
+  or (
+    public
+      .tracker_activity_digest_deliveries
+      .delivery_status = 'pending'
+
+    and public
+      .tracker_activity_digest_deliveries
+      .updated_at <
+        now() - interval '10 minutes'
+  )
+
+            returning
+              tracker_id,
+              recipient_user_id,
+              digest_local_date
+            `,
+            [
+              recipient.tracker_id,
+              recipient.user_id,
+              digestLocalDate,
+              timezone,
+              purchases.length,
+              transactionTotal
+            ]
+          );
+
+        /*
+          No returned row means this digest was already sent or is
+          currently pending from another job invocation.
+        */
+        if (!claimResult.rowCount) {
+          summary.digests_skipped += 1;
+          continue;
+        }
+
+        try {
+          const purchaseRowsHtml =
+            dailyDigestPurchaseRowsHtml(
+              purchases
+            );
+
+          const { data, error } =
+            await resend.emails.send({
+              from:
+                process.env.RESEND_FROM_EMAIL,
+
+              to: [
+                recipient.email_address
+              ],
+
+              subject:
+                "Deadbeat Tracker — Shared Activity Summary",
+
+              html: `
+                <div style="
+                  max-width:680px;
+                  margin:0 auto;
+                  font-family:Arial, Helvetica, sans-serif;
+                  color:#1f2937;
+                ">
+                  <h2 style="
+                    margin:0 0 14px;
+                    color:#12355b;
+                  ">
+                    Shared Tracker Activity
+                  </h2>
+
+                  <p>
+                    Other tracker members recorded
+                    <strong>${purchases.length}</strong>
+                    ${
+                      purchases.length === 1
+                        ? "purchase"
+                        : "purchases"
+                    }
+                    today.
+                  </p>
+
+                  <p>
+                    <strong>Total new expenses:</strong>
+                    ${formatEmailMoney(
+                      transactionTotal
+                    )}
+                  </p>
+
+                  <table style="
+                    width:100%;
+                    border-collapse:collapse;
+                    margin-top:18px;
+                  ">
+                    <thead>
+                      <tr>
+                        <th style="
+                          text-align:left;
+                          padding:8px;
+                          border-bottom:2px solid #12355b;
+                        ">
+                          Transaction
+                        </th>
+
+                        <th style="
+                          text-align:right;
+                          padding:8px;
+                          border-bottom:2px solid #12355b;
+                        ">
+                          Amount
+                        </th>
+
+                        <th style="
+                          text-align:right;
+                          padding:8px;
+                          border-bottom:2px solid #12355b;
+                        ">
+                          Funding
+                        </th>
+                      </tr>
+                    </thead>
+
+                    <tbody>
+                      ${purchaseRowsHtml}
+                    </tbody>
+                  </table>
+
+                  <p style="
+                    margin-top:20px;
+                    color:#64748b;
+                    font-size:13px;
+                  ">
+                    This summary reflects purchases currently recorded
+                    in a shared Deadbeat Tracker. Funding status may
+                    change if a member records or updates a transfer.
+                  </p>
+                </div>
+              `,
+
+              text: [
+                "Deadbeat Tracker — Shared Activity Summary",
+                "",
+                `Other tracker members recorded ${purchases.length} ${
+                  purchases.length === 1
+                    ? "purchase"
+                    : "purchases"
+                } today.`,
+                `Total new expenses: ${formatEmailMoney(
+                  transactionTotal
+                )}`,
+                "",
+                dailyDigestPurchaseLines(
+                  purchases
+                ),
+                "",
+                "Funding status may change if a member records or updates a transfer."
+              ].join("\n")
+            });
+
+          if (error) {
+            throw new Error(
+              error.message ||
+              "Resend could not send the daily digest."
+            );
+          }
+
+          await pool.query(
+            `
+            update public
+              .tracker_activity_digest_deliveries
+            set
+              delivery_status = 'sent',
+              provider_message_id = $4,
+              sent_at = now(),
+              last_error = null,
+              updated_at = now()
+
+            where tracker_id = $1
+              and recipient_user_id = $2
+              and digest_local_date = $3
+            `,
+            [
+              recipient.tracker_id,
+              recipient.user_id,
+              digestLocalDate,
+              data?.id || null
+            ]
+          );
+
+          summary.digests_sent += 1;
+
+          summary.details.push({
+            tracker_id: recipient.tracker_id,
+            user_id: recipient.user_id,
+            status: "sent",
+            transaction_count:
+              purchases.length
+          });
+
+        } catch (emailError) {
+          const errorMessage = String(
+            emailError?.message ||
+            emailError
+          ).slice(0, 2000);
+
+          await pool.query(
+            `
+            update public
+              .tracker_activity_digest_deliveries
+            set
+              delivery_status = 'failed',
+              last_error = $4,
+              updated_at = now()
+
+            where tracker_id = $1
+              and recipient_user_id = $2
+              and digest_local_date = $3
+            `,
+            [
+              recipient.tracker_id,
+              recipient.user_id,
+              digestLocalDate,
+              errorMessage
+            ]
+          );
+
+          summary.digests_failed += 1;
+
+          summary.details.push({
+            tracker_id: recipient.tracker_id,
+            user_id: recipient.user_id,
+            status: "failed",
+            error: errorMessage
+          });
+
+          console.error(
+            "Daily tracker activity digest failed:",
+            {
+              tracker_id: recipient.tracker_id,
+              recipient_user_id:
+                recipient.user_id,
+              error: errorMessage
+            }
+          );
+        }
+      }
+
+      return res.json({
+        success: true,
+        summary
+      });
+
+    } catch (error) {
+      console.error(
+        "run-daily-tracker-activity-digests error:",
+        error
+      );
+
+      return res.status(500).json({
+        error:
+          "Unable to process daily tracker activity digests."
+      });
+    }
+  }
+);
 // ============================================================
 // BACKEND BUILD 1.1 — PLAID TRANSACTION SYNC AND RECURRING
 // TRANSFER BANK MATCHING
