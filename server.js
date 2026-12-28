@@ -4760,7 +4760,8 @@ function formatEmailMoney(value) {
 }
 /*
   Digest times use 24-hour HH:MM values and are intentionally limited
-  to 15-minute intervals because the scheduler runs every 15 minutes.
+  to 15-minute intervals. The scheduler runs repeatedly so it has
+multiple chances to reach each selected delivery-time window.
 */
 function normalizeDailyActivityDigestTime(value) {
   const timeValue = String(
@@ -5562,7 +5563,6 @@ const selectedDigestTime =
   Every execution, including a manual workflow run, honors the
   recipient's saved local delivery time.
 */
-if (
 if (
   !isDailyActivityDigestDue(
     localNow,
