@@ -5091,6 +5091,621 @@ app.post(
     }
   }
 );
+/*
+  PAYMENT-TO-EXPENSE ALLOCATION APPLY
+
+  Saves user-confirmed allocations for a completed payment.
+
+  Safeguards:
+  - payment must be completed and belong to the current tracker;
+  - every expense must be on the same card as the payment;
+  - every expense must be dated on or before the payment;
+  - automatic late fees cannot be allocated;
+  - payment allocations cannot exceed the completed payment amount;
+  - expense allocations cannot exceed each expense's remaining amount;
+  - Daily Funding queue records are deactivated only when an expense
+    becomes fully funded;
+  - no bank transfer, Dwolla request, or real-money movement occurs.
+*/
+app.post(
+  "/apply-payment-expense-allocations",
+  requireVerifiedTrackerMember,
+  async (req, res) => {
+    const paymentEntryId = String(
+      req.body?.payment_entry_id || ""
+    ).trim();
+
+    const requestedAllocations = Array.isArray(
+      req.body?.allocations
+    )
+      ? req.body.allocations
+      : [];
+
+    if (!paymentEntryId) {
+      return res.status(400).json({
+        error: "payment_entry_id is required."
+      });
+    }
+
+    if (!requestedAllocations.length) {
+      return res.status(400).json({
+        error:
+          "Select at least one expense allocation to apply."
+      });
+    }
+
+    /*
+      Require positive dollar values with no more than two decimal
+      places before converting to integer cents.
+    */
+    function allocationCents(value) {
+      const normalized = String(
+        value ?? ""
+      ).trim();
+
+      if (
+        !/^\d+(?:\.\d{1,2})?$/.test(
+          normalized
+        )
+      ) {
+        return null;
+      }
+
+      const cents = Math.round(
+        Number(normalized) * 100
+      );
+
+      return cents > 0
+        ? cents
+        : null;
+    }
+
+    const normalizedAllocations = [];
+    const expenseIds = new Set();
+
+    for (const allocation of requestedAllocations) {
+      const expenseEntryId = String(
+        allocation?.expense_entry_id || ""
+      ).trim();
+
+      const amountInCents = allocationCents(
+        allocation?.allocated_amount
+      );
+
+      if (!expenseEntryId || amountInCents === null) {
+        return res.status(400).json({
+          error:
+            "Each allocation requires an expense ID and a positive amount with no more than two decimal places."
+        });
+      }
+
+      if (expenseIds.has(expenseEntryId)) {
+        return res.status(400).json({
+          error:
+            "Each expense may appear only once in an allocation request."
+        });
+      }
+
+      expenseIds.add(expenseEntryId);
+
+      normalizedAllocations.push({
+        expenseEntryId,
+        amountInCents
+      });
+    }
+
+    const trackerId =
+      req.authenticatedTrackerId;
+
+    const authenticatedUserId =
+      req.authenticatedUserId;
+
+    const client = await pool.connect();
+    let transactionStarted = false;
+
+    try {
+      /*
+        Serializable prevents concurrent allocation requests from
+        successfully over-allocating one payment or expense.
+      */
+      await client.query(
+        "BEGIN ISOLATION LEVEL SERIALIZABLE"
+      );
+
+      transactionStarted = true;
+
+      const { rows: paymentRows } =
+        await client.query(
+          `
+          select
+            id,
+            tracker_id,
+            card_id,
+            merchant,
+            amount,
+            entry_date,
+            cash_moved,
+            is_planned_payment
+
+          from public.entries
+
+          where id = $1
+            and tracker_id = $2
+            and entry_type = 'payment'
+
+          limit 1
+          for update
+          `,
+          [
+            paymentEntryId,
+            trackerId
+          ]
+        );
+
+      const payment = paymentRows[0];
+
+      if (!payment) {
+        await client.query("ROLLBACK");
+        transactionStarted = false;
+
+        return res.status(404).json({
+          error:
+            "The selected payment was not found in this tracker."
+        });
+      }
+
+      if (
+        payment.cash_moved !== true ||
+        payment.is_planned_payment === true
+      ) {
+        await client.query("ROLLBACK");
+        transactionStarted = false;
+
+        return res.status(400).json({
+          error:
+            "Only a completed, non-planned payment can be applied to expenses."
+        });
+      }
+
+      const paymentAmountInCents = Math.round(
+        Number(payment.amount || 0) * 100
+      );
+
+      if (
+        !payment.card_id ||
+        paymentAmountInCents <= 0
+      ) {
+        await client.query("ROLLBACK");
+        transactionStarted = false;
+
+        return res.status(400).json({
+          error:
+            "The selected payment has an invalid card or amount."
+        });
+      }
+
+      /*
+        Lock this payment's existing allocation rows before totaling
+        them. A later Apply action may use the payment's remaining
+        unallocated amount.
+      */
+      const { rows: paymentAllocationRows } =
+        await client.query(
+          `
+          select
+            id,
+            allocated_amount
+
+          from public.payment_expense_allocations
+
+          where tracker_id = $1
+            and payment_entry_id = $2
+
+          for update
+          `,
+          [
+            trackerId,
+            payment.id
+          ]
+        );
+
+      const alreadyAllocatedInCents =
+        paymentAllocationRows.reduce(
+          (total, row) =>
+            total +
+            Math.round(
+              Number(
+                row.allocated_amount || 0
+              ) * 100
+            ),
+          0
+        );
+
+      const requestedTotalInCents =
+        normalizedAllocations.reduce(
+          (total, allocation) =>
+            total + allocation.amountInCents,
+          0
+        );
+
+      const availablePaymentInCents = Math.max(
+        0,
+        paymentAmountInCents -
+        alreadyAllocatedInCents
+      );
+
+      if (
+        requestedTotalInCents >
+        availablePaymentInCents
+      ) {
+        await client.query("ROLLBACK");
+        transactionStarted = false;
+
+        return res.status(400).json({
+          error:
+            "The selected allocations exceed the payment amount still available to allocate."
+        });
+      }
+
+      const savedAllocations = [];
+
+      for (const allocation of normalizedAllocations) {
+        const { rows: expenseRows } =
+          await client.query(
+            `
+            select
+              id,
+              tracker_id,
+              card_id,
+              merchant,
+              amount,
+              entry_date,
+              cash_moved,
+              is_auto_late_fee
+
+            from public.entries
+
+            where id = $1
+              and tracker_id = $2
+              and entry_type = 'expense'
+
+            limit 1
+            for update
+            `,
+            [
+              allocation.expenseEntryId,
+              trackerId
+            ]
+          );
+
+        const expense = expenseRows[0];
+
+        if (!expense) {
+          throw new Error(
+            "One selected expense was not found in this tracker."
+          );
+        }
+
+        if (expense.card_id !== payment.card_id) {
+          throw new Error(
+            "Every selected expense must belong to the same credit card as the payment."
+          );
+        }
+
+        if (
+          String(expense.entry_date) >
+          String(payment.entry_date)
+        ) {
+          throw new Error(
+            "A payment cannot be applied to an expense dated after the payment."
+          );
+        }
+
+        if (expense.is_auto_late_fee === true) {
+          throw new Error(
+            "Automatic late-fee entries cannot be paid through expense allocation."
+          );
+        }
+
+        if (expense.cash_moved === true) {
+          throw new Error(
+            `"${expense.merchant}" is already marked fully covered.`
+          );
+        }
+
+        /*
+          Lock the existing allocation rows for this expense before
+          calculating its remaining funding amount.
+        */
+        const { rows: existingExpenseAllocationRows } =
+          await client.query(
+            `
+            select
+              id,
+              allocated_amount
+
+            from public.payment_expense_allocations
+
+            where tracker_id = $1
+              and expense_entry_id = $2
+
+            for update
+            `,
+            [
+              trackerId,
+              expense.id
+            ]
+          );
+
+        const existingPaymentFundingInCents =
+          existingExpenseAllocationRows.reduce(
+            (total, row) =>
+              total +
+              Math.round(
+                Number(
+                  row.allocated_amount || 0
+                ) * 100
+              ),
+            0
+          );
+
+        const { rows: transferFundingRows } =
+          await client.query(
+            `
+            select
+              coalesce(
+                sum(transfer.amount),
+                0
+              ) as funded_amount
+
+            from public.bank_account_transfers
+              as transfer
+
+            where transfer.expense_entry_id = $1
+
+              and (
+                (
+                  transfer.transfer_mode =
+                    'manual_recorded'
+
+                  and coalesce(
+                    transfer.cash_moved,
+                    false
+                  ) = true
+                )
+
+                or (
+                  transfer.transfer_mode =
+                    'plaid_live'
+
+                  and lower(
+                    coalesce(
+                      transfer.transfer_status,
+                      ''
+                    )
+                  ) = 'settled'
+                )
+
+                or (
+                  transfer.transfer_mode is null
+
+                  and coalesce(
+                    transfer.cash_moved,
+                    false
+                  ) = true
+                )
+              )
+            `,
+            [
+              expense.id
+            ]
+          );
+
+        const completedTransferFundingInCents =
+          Math.round(
+            Number(
+              transferFundingRows[0]
+                ?.funded_amount || 0
+            ) * 100
+          );
+
+        const expenseAmountInCents = Math.round(
+          Number(expense.amount || 0) * 100
+        );
+
+        const alreadyFundedInCents = Math.min(
+          expenseAmountInCents,
+          completedTransferFundingInCents +
+          existingPaymentFundingInCents
+        );
+
+        const remainingExpenseInCents = Math.max(
+          0,
+          expenseAmountInCents -
+          alreadyFundedInCents
+        );
+
+        if (
+          allocation.amountInCents >
+          remainingExpenseInCents
+        ) {
+          throw new Error(
+            `"${expense.merchant}" can receive no more than ${
+              (remainingExpenseInCents / 100)
+                .toFixed(2)
+            } from this payment.`
+          );
+        }
+
+        /*
+          Each payment/expense pair remains one ledger row. A later
+          allocation to the same pair adds to that allocation instead
+          of creating a duplicate row.
+        */
+        const { rows: savedRows } =
+          await client.query(
+            `
+            insert into public.payment_expense_allocations (
+              tracker_id,
+              payment_entry_id,
+              expense_entry_id,
+              allocated_amount,
+              created_by,
+              allocated_at,
+              updated_at
+            )
+            values (
+              $1, $2, $3, $4, $5,
+              now(), now()
+            )
+            on conflict (
+              payment_entry_id,
+              expense_entry_id
+            )
+            do update set
+              allocated_amount =
+                public.payment_expense_allocations
+                  .allocated_amount +
+                excluded.allocated_amount,
+              updated_at = now()
+
+            returning
+              id,
+              expense_entry_id,
+              allocated_amount,
+              allocated_at
+            `,
+            [
+              trackerId,
+              payment.id,
+              expense.id,
+              allocation.amountInCents / 100,
+              authenticatedUserId
+            ]
+          );
+
+        const totalFundedAfterAllocationInCents =
+          alreadyFundedInCents +
+          allocation.amountInCents;
+
+        const nowFullyFunded =
+          totalFundedAfterAllocationInCents >=
+          expenseAmountInCents;
+
+        /*
+          A completed expense must not remain eligible for a future
+          11:45 PM Daily Funding Transfer Preview.
+        */
+        if (nowFullyFunded) {
+          await client.query(
+            `
+            update public.expense_funding_queue
+            set active = false
+
+            where tracker_id = $1
+              and expense_entry_id = $2
+              and active = true
+            `,
+            [
+              trackerId,
+              expense.id
+            ]
+          );
+        }
+
+        savedAllocations.push({
+          id:
+            savedRows[0]?.id || null,
+
+          expense_entry_id:
+            expense.id,
+
+          merchant:
+            expense.merchant || "Expense",
+
+          applied_amount:
+            allocation.amountInCents / 100,
+
+          remaining_after_allocation:
+            Math.max(
+              0,
+              expenseAmountInCents -
+              totalFundedAfterAllocationInCents
+            ) / 100,
+
+          fully_funded:
+            nowFullyFunded
+        });
+      }
+
+      await client.query("COMMIT");
+      transactionStarted = false;
+
+      console.log(
+        "PAYMENT-EXPENSE-ALLOCATIONS applied:",
+        {
+          tracker_id: trackerId,
+          payment_entry_id: payment.id,
+          allocation_count:
+            savedAllocations.length,
+          applied_by:
+            authenticatedUserId
+        }
+      );
+
+      return res.json({
+        success: true,
+
+        payment_entry_id:
+          payment.id,
+
+        payment_amount:
+          paymentAmountInCents / 100,
+
+        previously_allocated_amount:
+          alreadyAllocatedInCents / 100,
+
+        newly_applied_amount:
+          requestedTotalInCents / 100,
+
+        remaining_unallocated_payment_amount:
+          (
+            availablePaymentInCents -
+            requestedTotalInCents
+          ) / 100,
+
+        allocations:
+          savedAllocations
+      });
+
+    } catch (error) {
+      if (transactionStarted) {
+        try {
+          await client.query("ROLLBACK");
+        } catch (rollbackError) {
+          console.error(
+            "Payment allocation rollback error:",
+            rollbackError
+          );
+        }
+      }
+
+      console.error(
+        "apply-payment-expense-allocations error:",
+        error
+      );
+
+      return res.status(500).json({
+        error:
+          error?.message ||
+          "Unable to apply the payment allocations."
+      });
+
+    } finally {
+      client.release();
+    }
+  }
+);
 function getTimeZoneParts(date, timezone) {
   const formatter = new Intl.DateTimeFormat("en-US", {
     timeZone: timezone || "UTC",
