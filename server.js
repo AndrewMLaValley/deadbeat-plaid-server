@@ -4665,6 +4665,432 @@ app.post(
     }
   }
 );
+/*
+  PAYMENT-TO-EXPENSE ALLOCATION PREVIEW
+
+  Returns a reviewable oldest-first allocation suggestion for one
+  completed card payment. This endpoint does not insert allocations,
+  modify expenses, remove queue records, or move money.
+*/
+app.post(
+  "/preview-payment-expense-allocations",
+  requireVerifiedTrackerMember,
+  async (req, res) => {
+    try {
+      const paymentEntryId = String(
+        req.body?.payment_entry_id || ""
+      ).trim();
+
+      if (!paymentEntryId) {
+        return res.status(400).json({
+          error: "payment_entry_id is required."
+        });
+      }
+
+      const trackerId =
+        req.authenticatedTrackerId;
+
+      const authenticatedUserId =
+        req.authenticatedUserId;
+
+      /*
+        Confirm the payment belongs to the authenticated user's
+        current tracker and has actually been completed.
+      */
+      const { rows: paymentRows } =
+        await pool.query(
+          `
+          select
+            id,
+            tracker_id,
+            card_id,
+            merchant,
+            amount,
+            entry_date,
+            cash_moved,
+            is_planned_payment
+
+          from public.entries
+
+          where id = $1
+            and tracker_id = $2
+            and entry_type = 'payment'
+
+          limit 1
+          `,
+          [
+            paymentEntryId,
+            trackerId
+          ]
+        );
+
+      const payment = paymentRows[0];
+
+      if (!payment) {
+        return res.status(404).json({
+          error:
+            "The selected payment was not found in this tracker."
+        });
+      }
+
+      if (payment.cash_moved !== true) {
+        return res.status(400).json({
+          error:
+            "Only a completed payment can be applied to expenses."
+        });
+      }
+
+      if (payment.is_planned_payment === true) {
+        return res.status(400).json({
+          error:
+            "A planned payment cannot be applied to expenses."
+        });
+      }
+
+      if (!payment.card_id) {
+        return res.status(400).json({
+          error:
+            "The completed payment is not associated with a credit card."
+        });
+      }
+
+      const paymentAmountInCents = Math.round(
+        Number(payment.amount || 0) * 100
+      );
+
+      if (paymentAmountInCents <= 0) {
+        return res.status(400).json({
+          error:
+            "The completed payment amount must be greater than zero."
+        });
+      }
+
+      /*
+        Preserve previously confirmed allocations for this payment.
+        A later review only suggests allocations from the remaining,
+        not-yet-allocated amount.
+      */
+      const { rows: paymentAllocationRows } =
+        await pool.query(
+          `
+          select
+            coalesce(
+              sum(allocated_amount),
+              0
+            ) as already_allocated_amount
+
+          from public.payment_expense_allocations
+
+          where tracker_id = $1
+            and payment_entry_id = $2
+          `,
+          [
+            trackerId,
+            payment.id
+          ]
+        );
+
+      const alreadyAllocatedInCents = Math.round(
+        Number(
+          paymentAllocationRows[0]
+            ?.already_allocated_amount || 0
+        ) * 100
+      );
+
+      const availablePaymentInCents = Math.max(
+        0,
+        paymentAmountInCents -
+        alreadyAllocatedInCents
+      );
+
+      /*
+        Eligible expenses:
+        - same tracker and same credit card as the payment;
+        - expense date is on or before the payment date;
+        - not an automatic late fee;
+        - not already marked fully covered;
+        - ordered oldest first for the suggested FIFO allocation.
+      */
+      const { rows: expenseRows } =
+        await pool.query(
+          `
+          select
+            expense.id,
+            expense.merchant,
+            expense.amount,
+            expense.entry_date,
+            expense.created_at,
+            expense.cash_moved,
+
+            coalesce(
+              completed_transfer_funding.funded_amount,
+              0
+            ) as completed_transfer_funded_amount,
+
+            coalesce(
+              payment_funding.funded_amount,
+              0
+            ) as payment_funded_amount,
+
+            coalesce(
+              queue_status.is_queued,
+              false
+            ) as is_queued_for_daily_funding
+
+          from public.entries as expense
+
+          left join lateral (
+            select
+              coalesce(
+                sum(transfer.amount),
+                0
+              ) as funded_amount
+
+            from public.bank_account_transfers
+              as transfer
+
+            where transfer.expense_entry_id =
+                  expense.id
+
+              and (
+                (
+                  transfer.transfer_mode =
+                    'manual_recorded'
+
+                  and coalesce(
+                    transfer.cash_moved,
+                    false
+                  ) = true
+                )
+
+                or (
+                  transfer.transfer_mode =
+                    'plaid_live'
+
+                  and lower(
+                    coalesce(
+                      transfer.transfer_status,
+                      ''
+                    )
+                  ) = 'settled'
+                )
+
+                or (
+                  transfer.transfer_mode is null
+
+                  and coalesce(
+                    transfer.cash_moved,
+                    false
+                  ) = true
+                )
+              )
+          ) as completed_transfer_funding
+            on true
+
+          left join lateral (
+            select
+              coalesce(
+                sum(allocation.allocated_amount),
+                0
+              ) as funded_amount
+
+            from public.payment_expense_allocations
+              as allocation
+
+            where allocation.tracker_id =
+                  expense.tracker_id
+
+              and allocation.expense_entry_id =
+                  expense.id
+          ) as payment_funding
+            on true
+
+          left join lateral (
+            select true as is_queued
+
+            from public.expense_funding_queue
+              as queue
+
+            where queue.tracker_id =
+                  expense.tracker_id
+
+              and queue.expense_entry_id =
+                  expense.id
+
+              and queue.active = true
+
+            limit 1
+          ) as queue_status
+            on true
+
+          where expense.tracker_id = $1
+            and expense.card_id = $2
+            and expense.entry_type = 'expense'
+            and expense.entry_date <= $3
+            and coalesce(
+              expense.is_auto_late_fee,
+              false
+            ) = false
+            and coalesce(
+              expense.cash_moved,
+              false
+            ) = false
+
+          order by
+            expense.entry_date asc,
+            expense.created_at asc,
+            expense.id asc
+          `,
+          [
+            trackerId,
+            payment.card_id,
+            payment.entry_date
+          ]
+        );
+
+      let unallocatedCents =
+        availablePaymentInCents;
+
+      const suggestedAllocations = [];
+
+      for (const expense of expenseRows) {
+        if (unallocatedCents <= 0) {
+          break;
+        }
+
+        const expenseAmountInCents = Math.round(
+          Number(expense.amount || 0) * 100
+        );
+
+        const completedTransferFundingInCents =
+          Math.round(
+            Number(
+              expense.completed_transfer_funded_amount ||
+              0
+            ) * 100
+          );
+
+        const paymentFundingInCents = Math.round(
+          Number(
+            expense.payment_funded_amount || 0
+          ) * 100
+        );
+
+        const alreadyFundedInCents = Math.min(
+          expenseAmountInCents,
+          completedTransferFundingInCents +
+          paymentFundingInCents
+        );
+
+        const remainingExpenseInCents = Math.max(
+          0,
+          expenseAmountInCents -
+          alreadyFundedInCents
+        );
+
+        if (remainingExpenseInCents <= 0) {
+          continue;
+        }
+
+        const suggestedAmountInCents = Math.min(
+          unallocatedCents,
+          remainingExpenseInCents
+        );
+
+        suggestedAllocations.push({
+          expense_entry_id:
+            expense.id,
+
+          merchant:
+            expense.merchant || "Expense",
+
+          entry_date:
+            expense.entry_date,
+
+          expense_amount:
+            expenseAmountInCents / 100,
+
+          already_funded_amount:
+            alreadyFundedInCents / 100,
+
+          remaining_amount:
+            remainingExpenseInCents / 100,
+
+          suggested_amount:
+            suggestedAmountInCents / 100,
+
+          will_be_fully_funded:
+            suggestedAmountInCents ===
+            remainingExpenseInCents,
+
+          is_queued_for_daily_funding:
+            expense.is_queued_for_daily_funding ===
+            true
+        });
+
+        unallocatedCents -=
+          suggestedAmountInCents;
+      }
+
+      const suggestedTotalInCents =
+        availablePaymentInCents -
+        unallocatedCents;
+
+      return res.json({
+        success: true,
+
+        payment: {
+          id:
+            payment.id,
+
+          merchant:
+            payment.merchant || "Payment",
+
+          card_id:
+            payment.card_id,
+
+          entry_date:
+            payment.entry_date,
+
+          payment_amount:
+            paymentAmountInCents / 100,
+
+          already_allocated_amount:
+            alreadyAllocatedInCents / 100,
+
+          available_to_allocate_amount:
+            availablePaymentInCents / 100
+        },
+
+        suggested_allocations:
+          suggestedAllocations,
+
+        suggested_total:
+          suggestedTotalInCents / 100,
+
+        unallocated_payment_amount:
+          unallocatedCents / 100,
+
+        allocation_method:
+          "oldest_outstanding_expenses_first",
+
+        generated_for_user_id:
+          authenticatedUserId
+      });
+
+    } catch (error) {
+      console.error(
+        "preview-payment-expense-allocations error:",
+        error
+      );
+
+      return res.status(500).json({
+        error:
+          "Unable to prepare the payment allocation preview."
+      });
+    }
+  }
+);
 function getTimeZoneParts(date, timezone) {
   const formatter = new Intl.DateTimeFormat("en-US", {
     timeZone: timezone || "UTC",
