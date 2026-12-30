@@ -5392,15 +5392,35 @@ app.post(
           );
         }
 
+              const expenseDateKey =
+          expense.entry_date instanceof Date
+            ? expense.entry_date
+                .toISOString()
+                .slice(0, 10)
+            : String(
+                expense.entry_date || ""
+              )
+                .slice(0, 10);
+
+        const paymentDateKey =
+          payment.entry_date instanceof Date
+            ? payment.entry_date
+                .toISOString()
+                .slice(0, 10)
+            : String(
+                payment.entry_date || ""
+              )
+                .slice(0, 10);
+
         if (
-          String(expense.entry_date) >
-          String(payment.entry_date)
+          !expenseDateKey ||
+          !paymentDateKey ||
+          expenseDateKey > paymentDateKey
         ) {
           throw new Error(
             "A payment cannot be applied to an expense dated after the payment."
           );
         }
-
         if (expense.is_auto_late_fee === true) {
           throw new Error(
             "Automatic late-fee entries cannot be paid through expense allocation."
