@@ -5706,6 +5706,237 @@ app.post(
     }
   }
 );
+/*
+  DELETE PAYMENT WITH ALLOCATION REVERSAL
+
+  Deletes one tracker payment and any confirmed payment-to-expense
+  allocation records attached to it.
+
+  This changes tracker records only. It never reverses a bank payment,
+  submits a transfer, contacts a card issuer, or moves real money.
+*/
+app.post(
+  "/delete-payment-with-allocations",
+  requireVerifiedTrackerMember,
+  async (req, res) => {
+    const paymentEntryId = String(
+      req.body?.payment_entry_id || ""
+    ).trim();
+
+    if (!paymentEntryId) {
+      return res.status(400).json({
+        error: "payment_entry_id is required."
+      });
+    }
+
+    const trackerId =
+      req.authenticatedTrackerId;
+
+    const client = await pool.connect();
+    let transactionStarted = false;
+
+    try {
+      await client.query("BEGIN");
+      transactionStarted = true;
+
+      /*
+        Lock the payment so it cannot be edited or deleted by another
+        active session while its allocation records are being removed.
+      */
+      const { rows: paymentRows } =
+        await client.query(
+          `
+          select
+            id,
+            merchant,
+            amount,
+            entry_date,
+            card_id
+
+          from public.entries
+
+          where id = $1
+            and tracker_id = $2
+            and entry_type = 'payment'
+
+          limit 1
+          for update
+          `,
+          [
+            paymentEntryId,
+            trackerId
+          ]
+        );
+
+      const payment = paymentRows[0];
+
+      if (!payment) {
+        await client.query("ROLLBACK");
+        transactionStarted = false;
+
+        return res.status(404).json({
+          error:
+            "The selected payment was not found in this tracker."
+        });
+      }
+
+      /*
+        Lock and summarize the payment allocations before deleting
+        them. The summary is returned for confirmation/audit display.
+      */
+      const { rows: allocationRows } =
+        await client.query(
+          `
+          select
+            allocation.id,
+            allocation.expense_entry_id,
+            allocation.allocated_amount,
+            expense.merchant as expense_merchant
+
+          from public.payment_expense_allocations
+            as allocation
+
+          left join public.entries as expense
+            on expense.id =
+               allocation.expense_entry_id
+
+          where allocation.tracker_id = $1
+            and allocation.payment_entry_id = $2
+
+          for update of allocation
+          `,
+          [
+            trackerId,
+            payment.id
+          ]
+        );
+
+      const reversedAllocationAmount =
+        allocationRows.reduce(
+          (total, allocation) =>
+            total +
+            Number(
+              allocation.allocated_amount || 0
+            ),
+          0
+        );
+
+      /*
+        Delete allocations first because the allocation table uses
+        foreign-key restrictions to protect audit relationships.
+      */
+      await client.query(
+        `
+        delete from public.payment_expense_allocations
+
+        where tracker_id = $1
+          and payment_entry_id = $2
+        `,
+        [
+          trackerId,
+          payment.id
+        ]
+      );
+
+      const deletePaymentResult =
+        await client.query(
+          `
+          delete from public.entries
+
+          where id = $1
+            and tracker_id = $2
+            and entry_type = 'payment'
+
+          returning
+            id,
+            merchant,
+            amount,
+            entry_date,
+            card_id
+          `,
+          [
+            payment.id,
+            trackerId
+          ]
+        );
+
+      if (!deletePaymentResult.rowCount) {
+        throw new Error(
+          "The payment could not be deleted."
+        );
+      }
+
+      await client.query("COMMIT");
+      transactionStarted = false;
+
+      console.log(
+        "PAYMENT deleted with allocations reversed:",
+        {
+          tracker_id: trackerId,
+          payment_entry_id: payment.id,
+          allocation_count:
+            allocationRows.length,
+          reversed_allocation_amount:
+            reversedAllocationAmount
+        }
+      );
+
+      return res.json({
+        success: true,
+
+        deleted_payment:
+          deletePaymentResult.rows[0],
+
+        reversed_allocation_count:
+          allocationRows.length,
+
+        reversed_allocation_amount:
+          reversedAllocationAmount,
+
+        reversed_allocations:
+          allocationRows.map(allocation => ({
+            expense_entry_id:
+              allocation.expense_entry_id,
+
+            merchant:
+              allocation.expense_merchant ||
+              "Expense",
+
+            allocated_amount:
+              Number(
+                allocation.allocated_amount || 0
+              )
+          }))
+      });
+
+    } catch (error) {
+      if (transactionStarted) {
+        try {
+          await client.query("ROLLBACK");
+        } catch (rollbackError) {
+          console.error(
+            "Payment deletion rollback error:",
+            rollbackError
+          );
+        }
+      }
+
+      console.error(
+        "delete-payment-with-allocations error:",
+        error
+      );
+
+      return res.status(500).json({
+        error:
+          error?.message ||
+          "Unable to delete the payment."
+      });
+
+    } finally {
+      client.release();
+    }
+  }
+);
 function getTimeZoneParts(date, timezone) {
   const formatter = new Intl.DateTimeFormat("en-US", {
     timeZone: timezone || "UTC",
