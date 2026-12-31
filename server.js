@@ -1842,6 +1842,167 @@ app.get('/ping', (req, res) => {
   console.log('PING endpoint hit');
   res.json({ ok: true, message: 'Backend reachable' });
 });
+/*
+  DWOLLA SANDBOX CONNECTION TEST
+
+  This endpoint confirms that the backend can authenticate with the
+  Dwolla Sandbox API. It is protected by a separate test-only secret.
+
+  It does not create Customers, Funding Sources, transfers, webhooks,
+  or any persistent Deadbeat Tracker records.
+*/
+app.post(
+  "/test-dwolla-sandbox-connection",
+  async (req, res) => {
+    const receivedTestSecret = String(
+      req.headers["x-dwolla-sandbox-test-secret"] ||
+      ""
+    );
+
+    const configuredTestSecret = String(
+      process.env.DWOLLA_SANDBOX_TEST_SECRET || ""
+    );
+
+    if (
+      !receivedTestSecret ||
+      !configuredTestSecret ||
+      receivedTestSecret !== configuredTestSecret
+    ) {
+      return res.status(401).json({
+        error:
+          "Unauthorized Dwolla Sandbox test request."
+      });
+    }
+
+    const environment = String(
+      process.env.DWOLLA_ENVIRONMENT || ""
+    )
+      .trim()
+      .toLowerCase();
+
+    const clientId = String(
+      process.env.DWOLLA_CLIENT_ID || ""
+    ).trim();
+
+    const clientSecret = String(
+      process.env.DWOLLA_CLIENT_SECRET || ""
+    ).trim();
+
+    /*
+      This test must never run against Dwolla production.
+    */
+    if (environment !== "sandbox") {
+      return res.status(400).json({
+        error:
+          "Dwolla Sandbox testing requires DWOLLA_ENVIRONMENT=sandbox."
+      });
+    }
+
+    if (!clientId || !clientSecret) {
+      return res.status(503).json({
+        error:
+          "Dwolla Sandbox credentials are not configured."
+      });
+    }
+
+    try {
+      const basicAuthorization = Buffer.from(
+        `${clientId}:${clientSecret}`,
+        "utf8"
+      ).toString("base64");
+
+      const tokenResponse = await fetch(
+        "https://api-sandbox.dwolla.com/token",
+        {
+          method: "POST",
+
+          headers: {
+            Authorization:
+              `Basic ${basicAuthorization}`,
+
+            "Content-Type":
+              "application/x-www-form-urlencoded"
+          },
+
+          body: "grant_type=client_credentials"
+        }
+      );
+
+      const tokenBody =
+        await tokenResponse.json().catch(
+          () => ({})
+        );
+
+      if (
+        !tokenResponse.ok ||
+        !tokenBody.access_token
+      ) {
+        console.error(
+          "Dwolla Sandbox token request failed:",
+          {
+            status: tokenResponse.status
+          }
+        );
+
+        return res.status(502).json({
+          error:
+            "Dwolla Sandbox did not accept the configured application credentials."
+        });
+      }
+
+      const rootResponse = await fetch(
+        "https://api-sandbox.dwolla.com/",
+        {
+          method: "GET",
+
+          headers: {
+            Authorization:
+              `Bearer ${tokenBody.access_token}`,
+
+            Accept:
+              "application/vnd.dwolla.v1.hal+json"
+          }
+        }
+      );
+
+      if (!rootResponse.ok) {
+        console.error(
+          "Dwolla Sandbox API connection test failed:",
+          {
+            status: rootResponse.status
+          }
+        );
+
+        return res.status(502).json({
+          error:
+            "Dwolla Sandbox credentials were accepted, but the Sandbox API could not be reached."
+        });
+      }
+
+      console.log(
+        "Dwolla Sandbox connection test succeeded."
+      );
+
+      return res.json({
+        success: true,
+        environment: "sandbox",
+        message:
+          "Dwolla Sandbox connection verified. No customer, funding source, transfer, or bank record was created."
+      });
+
+    } catch (error) {
+      console.error(
+        "Dwolla Sandbox connection test error:",
+        error
+      );
+
+      return res.status(502).json({
+        error:
+          "Unable to complete the Dwolla Sandbox connection test."
+      });
+    }
+  }
+);
 // Notification configuration check
 app.get('/notification-config', (req, res) => {
   const resendConfigured =
