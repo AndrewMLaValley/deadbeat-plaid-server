@@ -24,12 +24,12 @@ jobs:
             ${{ secrets.DAILY_ACTIVITY_DIGEST_JOB_SECRET }}
 
         run: |
-          curl --fail-with-body --silent --show-error \
-            --retry 3 \
-            --retry-delay 20 \
-            --retry-connrefused \
-            --request POST \
-            "$DIGEST_JOB_URL" \
-            --header "Content-Type: application/json" \
-            --header "x-daily-activity-digest-job-secret: $DIGEST_JOB_SECRET" \
-            --data '{}'
+        curl --fail-with-body --silent --show-error \
+  --connect-timeout 20 \
+  --max-time 90 \
+  --request POST \
+  "$DIGEST_JOB_URL" \
+  --header "Content-Type: application/json" \
+  --header "User-Agent: DeadbeatTracker-DailyDigest/1.0" \
+  --header "x-daily-activity-digest-job-secret: $DIGEST_JOB_SECRET" \
+  --data '{}'
