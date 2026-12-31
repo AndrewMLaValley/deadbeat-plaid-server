@@ -1,0 +1,31 @@
+name: Dwolla Sandbox Connection Test
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  test-dwolla-sandbox-connection:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+
+    steps:
+      - name: Verify protected Dwolla Sandbox connection
+        env:
+          DWOLLA_TEST_URL: >-
+            https://deadbeat-plaid-server-3.onrender.com/test-dwolla-sandbox-connection
+          DWOLLA_SANDBOX_TEST_SECRET: >-
+            ${{ secrets.DWOLLA_SANDBOX_TEST_SECRET }}
+
+        run: |
+          curl --fail-with-body --silent --show-error \
+            --connect-timeout 20 \
+            --max-time 90 \
+            --request POST \
+            "$DWOLLA_TEST_URL" \
+            --header "Content-Type: application/json" \
+            --header "User-Agent: DeadbeatTracker-DwollaSandboxTest/1.0" \
+            --header "x-dwolla-sandbox-test-secret: $DWOLLA_SANDBOX_TEST_SECRET" \
+            --data '{}' \
+            --write-out "\nHTTP status: %{http_code}\n"
