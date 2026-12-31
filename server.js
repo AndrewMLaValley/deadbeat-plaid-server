@@ -6086,9 +6086,16 @@ function normalizeDailyActivityDigestTime(value) {
   }`;
 }
 /*
-  Allows a digest to run during the selected 15-minute scheduler
-  window. For example, a 19:15 selection may run from 19:15 through
-  19:29 in the recipient's selected timezone.
+  Allows a digest to run shortly after the recipient's selected local
+  evening delivery time.
+
+  GitHub Actions checks every 15 minutes. A 30-minute window provides
+  a backup opportunity if one scheduled run starts late or fails.
+
+  Example:
+  - A 19:15 selection is eligible from 19:15 through 19:44.
+  - The delivery table still permits only one sent digest for that
+    tracker, recipient, and recipient-local calendar date.
 */
 function isDailyActivityDigestDue(
   localNow,
@@ -6103,15 +6110,29 @@ function isDailyActivityDigestDue(
     .split(":")
     .map(Number);
 
-  if (localNow.hour !== selectedHour) {
-    return false;
-  }
+  const currentMinutes =
+    (localNow.hour * 60) +
+    localNow.minute;
+
+  const selectedMinutes =
+    (selectedHour * 60) +
+    selectedMinute;
+
+  /*
+    Do not roll a late-evening digest into the next local calendar day.
+    For example, a 23:45 selection remains eligible only until 23:59.
+  */
+  const finalEligibleMinute = Math.min(
+    selectedMinutes + 29,
+    (24 * 60) - 1
+  );
 
   return (
-    localNow.minute >= selectedMinute &&
-    localNow.minute < selectedMinute + 15
+    currentMinutes >= selectedMinutes &&
+    currentMinutes <= finalEligibleMinute
   );
 }
+ 
 function dailyDigestFundingStatus(purchase) {
   const expenseAmount = Number(
     purchase.amount || 0
