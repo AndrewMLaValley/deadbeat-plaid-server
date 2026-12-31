@@ -2,7 +2,7 @@ name: Daily Shared Tracker Activity Digest
 
 on:
   schedule:
-    - cron: "*/5 * * * *"
+    - cron: "*/15 * * * *"
 
   workflow_dispatch:
 
@@ -13,6 +13,7 @@ concurrency:
 jobs:
   send-daily-digest:
     runs-on: ubuntu-latest
+    timeout-minutes: 3
 
     steps:
       - name: Run daily activity digest job
@@ -24,12 +25,13 @@ jobs:
             ${{ secrets.DAILY_ACTIVITY_DIGEST_JOB_SECRET }}
 
         run: |
-        curl --fail-with-body --silent --show-error \
-  --connect-timeout 20 \
-  --max-time 90 \
-  --request POST \
-  "$DIGEST_JOB_URL" \
-  --header "Content-Type: application/json" \
-  --header "User-Agent: DeadbeatTracker-DailyDigest/1.0" \
-  --header "x-daily-activity-digest-job-secret: $DIGEST_JOB_SECRET" \
-  --data '{}'
+          curl --fail-with-body --silent --show-error \
+            --connect-timeout 20 \
+            --max-time 90 \
+            --request POST \
+            "$DIGEST_JOB_URL" \
+            --header "Content-Type: application/json" \
+            --header "User-Agent: DeadbeatTracker-DailyDigest/1.0" \
+            --header "x-daily-activity-digest-job-secret: $DIGEST_JOB_SECRET" \
+            --data '{}' \
+            --write-out "\nHTTP status: %{http_code}\n"
