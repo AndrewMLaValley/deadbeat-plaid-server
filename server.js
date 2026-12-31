@@ -7166,14 +7166,15 @@ where public
                         ">
                           Transaction
                         </th>
-
-                        <th style="
-                          text-align:right;
-                          padding:8px;
-                          border-bottom:2px solid #12355b;
-                        ">
-                          Amount
-                        </th>
+<th style="
+  width:88px;
+  text-align:right;
+  padding:8px;
+  border-bottom:2px solid #12355b;
+  white-space:nowrap;
+">
+  Amount
+</th>
 
                         <th style="
                           text-align:right;
